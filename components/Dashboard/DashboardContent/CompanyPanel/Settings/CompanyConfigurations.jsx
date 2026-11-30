@@ -10,7 +10,7 @@ import {
   Building2, Loader2, Save, Clock, User, CheckSquare, AlertCircle,
   Info, Trash2, Plus, Settings, Users, Calendar, TrendingUp,
   Edit3, Timer, RefreshCw, Globe, Coffee, ChevronDown, X,
-  Zap, Check, BookOpen, AlarmClock, ClipboardList, Smartphone, Route,
+  Zap, Check, BookOpen, AlarmClock, ClipboardList, Smartphone, Route, Stethoscope,
 } from "lucide-react";
 import { toast, Toaster } from "sonner";
 import useAuthStore from "@/store/useAuthStore";
@@ -31,6 +31,7 @@ import { Label } from "@/components/ui/label";
 import { useConfirmCompanySave } from "@/components/ui/confirm-company-save";
 import { TIMEZONES } from "@/lib/timezones";
 import { announceTaskReportSetting } from "@/lib/taskReportsApi";
+import { announcePatientBillingSetting } from "@/lib/patientsApi"; // BB-154
 import { TASK_REPORT_MODES, FORM_WINDOW, FORM_WINDOW_PRESETS, fmtWindowHours } from "@/lib/taskReportFormsApi";
 
 // ── Quick Guide data ─────────────────────────────────────────────────────────
@@ -148,6 +149,18 @@ const GUIDE_SECTIONS = [
       "Routes show on Locations → Employee Map → Routes, for one day or one employee at a time",
       "Gaps (phone off, no signal, permission removed) and fake GPS reported by the phone are marked",
       "Tell employees before switching it on (California: continuous location is personal information)",
+      "Saves immediately, no save button needed",
+    ],
+  },
+  {
+    icon: Stethoscope, color: "orange", title: "Trial Features: Patient billing", badge: "Admin", badgeColor: "purple",
+    who: "Admin / Superadmin",
+    desc: "Bill hours per patient. Adds a Patients page and a patient on each shift template. Off by default.",
+    bullets: [
+      "Patients page under Organizations & People: patient number + a short name (initials, never full names or medical details)",
+      "Shift templates get an optional Patient; several templates can bill to the same patient",
+      "Supervisors can view patients but not add, edit or delete them",
+      "Turning it off hides everything; nothing is deleted, and turning it back on brings it all back",
       "Saves immediately, no save button needed",
     ],
   },
@@ -2014,6 +2027,47 @@ function FaceCaptureSetting({ on, clockIn, canEdit, saving, onChange }) {
 const PUNCH_DEVICE_NOTICE =
   "When you clock in or out, BizBuddy records the device you used, its network address and the time our server received the punch. This confirms that your punches are genuine and protects both you and the company.";
 
+// BB-154: Patient billing (trial) — a Patients page and a patient on each shift template
+function PatientBillingCard({ loading, enabled, canEdit, saving, onChange }) {
+  return (
+    <Card className="border-[1.5px] shadow-md overflow-hidden">
+      <CardStripe />
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
+          <SectionIcon icon={Stethoscope} color="orange" />
+          Patient billing (trial)
+        </CardTitle>
+        <p className="text-xs text-neutral-500 mt-0.5">
+          Bill hours per patient. Adds a Patients page and a patient on each shift template.
+        </p>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {loading ? (
+          <Skeleton className="h-10 w-full" />
+        ) : (
+          <>
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <p className="text-sm font-semibold text-neutral-700 dark:text-neutral-300">{enabled ? "On" : "Off"}</p>
+                <p className="text-xs text-neutral-500">
+                  {enabled
+                    ? "Patients is under Organizations & People, and shift templates have a Patient field."
+                    : "Turning it off hides patients everywhere. Nothing is deleted; turning it back on brings it all back."}
+                </p>
+              </div>
+              <Toggle on={Boolean(enabled)} loading={saving} disabled={!canEdit} onChange={(v) => onChange(v)} />
+            </div>
+            <p className="text-xs text-neutral-500">
+              Patient records are health information: use a patient number and initials or a short name only.
+            </p>
+            {!canEdit && <p className="text-xs text-neutral-500">Only admins can change this setting.</p>}
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function PunchDeviceProofCard({ loading, enabled, canEdit, saving, onChange }) {
   const [confirmOn, setConfirmOn] = useState(false);
   const handleToggle = (next) => {
@@ -2310,6 +2364,7 @@ export default function ModernCompanyConfigurations() {
   const [savingTaskReportMode,    setSavingTaskReportMode]    = useState(false); // BB-129 phase 1
   const [savingFormWindow,        setSavingFormWindow]        = useState(false); // BB-129 phase 2
   const [savingPunchDeviceProof,  setSavingPunchDeviceProof]  = useState(false); // BB-134
+  const [savingPatientBilling, setSavingPatientBilling] = useState(false); // BB-154
   const [savingBreadcrumbs,       setSavingBreadcrumbs]       = useState(false); // BB-128 part 2
   // BB-151: every company-wide save asks "Save changes?" first (department toggles excepted, not recorded)
   const { confirmSave, confirmDialog } = useConfirmCompanySave();
@@ -2502,6 +2557,7 @@ export default function ModernCompanyConfigurations() {
         timezone, cutoffPageView: _cutoffPageView, taskReportEnabled: _taskReportEnabled,
         taskReportMode: _taskReportMode, taskReportFormWindowHours: _taskReportFormWindowHours,
         punchDeviceProofEnabled: _punchDeviceProofEnabled, // BB-134: saves on its own (savePunchDeviceProof)
+        patientBillingEnabled: _patientBillingEnabled,     // BB-154: saves on its own (savePatientBilling)
         breadcrumbsEnabled: _breadcrumbsEnabled,            // BB-128 part 2: saveBreadcrumbsEnabled
         breadcrumbIntervalMinutes: _breadcrumbIntervalMinutes, // BB-128 part 2: saveBreadcrumbInterval
         taskReportFaceCapture: _taskReportFaceCapture,         // BB-141: saveFaceCapture
@@ -2692,6 +2748,26 @@ export default function ModernCompanyConfigurations() {
       } else toast.error(j.error || j.message || "Failed to save the punch device setting");
     } catch { toast.error("Network error saving the punch device setting"); }
     setSavingPunchDeviceProof(false);
+  };
+
+  // ── API: PATCH /api/company-settings { patientBillingEnabled } (BB-154) ──
+  const savePatientBilling = async (value) => {
+    setSavingPatientBilling(true);
+    try {
+      const r = await fetch(`${API}/api/company-settings`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ patientBillingEnabled: value }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok) {
+        const saved = Boolean(j.data?.patientBillingEnabled ?? value);
+        setDraft((p) => ({ ...p, patientBillingEnabled: saved }));
+        announcePatientBillingSetting(saved); // sidebar shows / hides Patients
+        toast.success(`Patient billing turned ${saved ? "on" : "off"}`);
+      } else toast.error(j.error || j.message || "Failed to save the patient billing setting");
+    } catch { toast.error("Network error saving the patient billing setting"); }
+    setSavingPatientBilling(false);
   };
 
   const handleTimezoneChange = (val) => { setPendingTimezone(val); setShowTimezoneModal(true); };
@@ -2895,6 +2971,13 @@ export default function ModernCompanyConfigurations() {
             canEdit={canEditTaskReport}
             saving={savingPunchDeviceProof}
             onChange={(v) => (v ? savePunchDeviceProof(v) : confirmSave(() => savePunchDeviceProof(v)))}
+          />
+          <PatientBillingCard
+            loading={loadingSettings}
+            enabled={draft?.patientBillingEnabled}
+            canEdit={canEditTaskReport}
+            saving={savingPatientBilling}
+            onChange={(v) => confirmSave(() => savePatientBilling(v))}
           />
           <BreadcrumbsSettingCard
             loading={loadingSettings}

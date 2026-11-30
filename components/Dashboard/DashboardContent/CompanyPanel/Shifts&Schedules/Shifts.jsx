@@ -27,6 +27,7 @@ import {
 import Link from "next/link";
 import { toast, Toaster } from "sonner";
 import useAuthStore from "@/store/useAuthStore";
+import { fetchPatientBillingEnabled, listPatients, patientName } from "@/lib/patientsApi"; // BB-154
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -108,7 +109,21 @@ export default function Shifts() {
     endTime: "17:00",
     differentialMultiplier: "1.0",
     timeZone: "",
+    patientId: "", // BB-154
   });
+
+  // BB-154: patient billing — a Patient on each template, only while the company setting is on
+  const [patientBilling, setPatientBilling] = useState(false);
+  const [activePatients, setActivePatients] = useState([]);
+  useEffect(() => {
+    if (!token) return;
+    fetchPatientBillingEnabled(API, token)
+      .then((on) => {
+        setPatientBilling(on);
+        if (on) listPatients(API, token, { status: "active" }).then(setActivePatients).catch(() => setActivePatients([]));
+      })
+      .catch(() => setPatientBilling(false));
+  }, [token]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const [showEdit, setShowEdit] = useState(false);
   const [editForm, setEditForm] = useState({
@@ -118,6 +133,8 @@ export default function Shifts() {
     endTime: "",
     differentialMultiplier: "1.0",
     timeZone: "",
+    patientId: "", // BB-154
+    currentPatient: null, // BB-154: the template's patient (may be inactive)
     autoLunchEntitled: false,
     autoBreakLunchMinutes: 60,
     autoBreakLunchAfterHours: 5,
@@ -245,7 +262,7 @@ const filteredSorted = useMemo(() => {
 
 
   const openCreate = () => {
-    setCreateForm({ shiftName: "", startTime: "08:00", endTime: "17:00", differentialMultiplier: "1.0" });
+    setCreateForm({ shiftName: "", startTime: "08:00", endTime: "17:00", differentialMultiplier: "1.0", patientId: "" });
     setShowCreate(true);
   };
 
@@ -259,6 +276,8 @@ const filteredSorted = useMemo(() => {
         endTime: createForm.endTime,
         differentialMultiplier: parseFloat(createForm.differentialMultiplier),
         timeZone: companyTimezone,
+        // BB-154: only while patient billing is on; left out otherwise
+        ...(patientBilling && createForm.patientId ? { patientId: createForm.patientId } : {}),
       };
       const r = await fetch(`${API}/api/shifts/create`, {
         method: "POST",
@@ -285,6 +304,8 @@ const filteredSorted = useMemo(() => {
       startTime: fmtClock(s.startTime),
       endTime: fmtClock(s.endTime),
       differentialMultiplier: String(s.differentialMultiplier),
+      patientId:      s.patient?.id || "", // BB-154
+      currentPatient: s.patient || null,
       autoLunchEntitled:        ab.autoLunchEntitled        || false,
       autoBreakLunchMinutes:    ab.autoBreakLunchMinutes    ?? 60,
       autoBreakLunchAfterHours: ab.autoBreakLunchAfterHours ?? 5,
@@ -307,6 +328,8 @@ const filteredSorted = useMemo(() => {
         endTime: editForm.endTime,
         differentialMultiplier: parseFloat(editForm.differentialMultiplier),
         timeZone: companyTimezone,
+        // BB-154: id to set, null to clear; left out when unchanged or while patient billing is off (keeps what's there)
+        ...(patientBilling && editForm.patientId !== (editForm.currentPatient?.id || "") ? { patientId: editForm.patientId || null } : {}),
         autoLunchEntitled:        editForm.autoLunchEntitled,
         autoBreakLunchMinutes:    editForm.autoBreakLunchMinutes,
         autoBreakLunchAfterHours: editForm.autoBreakLunchAfterHours,
@@ -445,6 +468,7 @@ const filteredSorted = useMemo(() => {
               <tr>
                 {[
                   { label: "Shift Name",    key: "shiftName",              align: "left"   },
+                  ...(patientBilling ? [{ label: "Patient", key: null, align: "left" }] : []), // BB-154
                   { label: "Time",          key: null,                     align: "left"   },
                   { label: "Duration",      key: "totalHours",             align: "center" },
                   { label: "Timezone",      key: "timeZone",               align: "center" },
@@ -506,6 +530,17 @@ const filteredSorted = useMemo(() => {
                     <td style={{ ...TD_STYLE }}>
                       <div style={{ fontSize: 13, fontWeight: 500 }}>{s.shiftName}</div>
                     </td>
+                    {patientBilling && (
+                      <td style={{ ...TD_STYLE }}>
+                        {s.patient ? (
+                          <span className={`text-[13px] whitespace-nowrap ${s.patient.status === "inactive" ? "text-muted-foreground" : ""}`}>
+                            {patientName(s.patient)}{s.patient.status === "inactive" ? " (inactive)" : ""}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">—</span>
+                        )}
+                      </td>
+                    )}
                     <td style={{ ...TD_STYLE, whiteSpace: "nowrap" }}>
                       <div style={{ fontSize: 13, fontFamily: "ui-monospace, monospace", fontWeight: 500 }}>
                         {fmtClock(s.startTime)} → {fmtClock(s.endTime)}
@@ -666,6 +701,23 @@ const filteredSorted = useMemo(() => {
               />
             </div>
 
+            {/* BB-154: Patient (optional), only while patient billing is on */}
+            {patientBilling && (
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="shift-create-patient" className="text-xs font-medium text-neutral-700 dark:text-neutral-300">Patient (optional)</label>
+                <select
+                  id="shift-create-patient"
+                  value={createForm.patientId}
+                  onChange={(e) => setCreateForm((p) => ({ ...p, patientId: e.target.value }))}
+                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-orange-200"
+                >
+                  <option value="">No patient</option>
+                  {activePatients.map((pt) => <option key={pt.id} value={pt.id}>{patientName(pt)}</option>)}
+                </select>
+                <span className="text-[11px] text-muted-foreground">Hours on this shift bill to this patient. Several templates can share one patient.</span>
+              </div>
+            )}
+
             {/* Preview */}
             {createForm.startTime && createForm.endTime && (
               <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "9px 12px", background: "#f0fdf4", border: "0.5px solid #bbf7d0", borderRadius: 8 }}>
@@ -775,6 +827,29 @@ const filteredSorted = useMemo(() => {
                 onBlur={e => (e.target.style.borderColor = "#d0d0d0")}
               />
             </div>
+
+            {/* BB-154: Patient (optional), only while patient billing is on */}
+            {patientBilling && (
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="shift-edit-patient" className="text-xs font-medium text-neutral-700 dark:text-neutral-300">Patient (optional)</label>
+                <select
+                  id="shift-edit-patient"
+                  value={editForm.patientId}
+                  onChange={(e) => setEditForm((p) => ({ ...p, patientId: e.target.value }))}
+                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-orange-200"
+                >
+                  <option value="">No patient</option>
+                  {/* keep the template's own patient listed even if it's inactive now */}
+                  {editForm.currentPatient && editForm.currentPatient.status === "inactive" && (
+                    <option value={editForm.currentPatient.id}>{patientName(editForm.currentPatient)} (inactive)</option>
+                  )}
+                  {activePatients.map((pt) => <option key={pt.id} value={pt.id}>{patientName(pt)}</option>)}
+                </select>
+                {editForm.currentPatient?.status === "inactive" && editForm.patientId === editForm.currentPatient.id && (
+                  <span className="text-[11px] text-amber-700 dark:text-amber-400">This patient is inactive. Saving keeps it; pick another patient or No patient to change it.</span>
+                )}
+              </div>
+            )}
 
             {/* Preview */}
             {editForm.startTime && editForm.endTime && (

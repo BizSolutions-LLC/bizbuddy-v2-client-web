@@ -13,6 +13,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { TooltipProvider, Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip";
 import SetupGuideCard from "@/components/Dashboard/SetupGuide/SetupGuideCard";
 import { fetchTaskReportEnabled, TASK_REPORT_SETTING_EVENT } from "@/lib/taskReportsApi";
+import { fetchPatientBillingEnabled, PATIENT_BILLING_SETTING_EVENT } from "@/lib/patientsApi"; // BB-154
 
 // ---------------------------------------------------------------------------
 // Navigation config
@@ -81,6 +82,8 @@ export const CompanyPanelItems = [
     children: [
       { id: "company/departments", label: "Departments" },
       { id: "company/employees", label: "Employees" },
+      // BB-154: only while Configurations → Trial Features → Patient billing is on (supervisors: view only)
+      { id: "company/patients", label: "Patients", requires: "patientBilling" },
       { id: "company/employee-deletion", label: "Employee Account Deletion", notifyKey: "deletion" },
     ],
   },
@@ -168,6 +171,7 @@ const FREE_ALLOWED = new Set([
   "company/contest-requests",
   "company/employee-report", // BB-129 trial: same plan access as Employees Punch logs
   "company/clock-out-forms", // BB-129 phase 1 trial: same as Employee Report
+  "company/patients",        // BB-154 trial: open on Free (Carlo, 2026-12-01)
   "company/deletion",
   "company/profile",
   "company/subscription",
@@ -693,7 +697,18 @@ export default function Sidebar({ isSidebarOpen, closeSidebar, onNavigateStart, 
     window.addEventListener(TASK_REPORT_SETTING_EVENT, onChange);
     return () => window.removeEventListener(TASK_REPORT_SETTING_EVENT, onChange);
   }, [token]);
-  const featureOn = { taskReport: taskReportEnabled };
+  // BB-154: "Patients" shows only while patient billing is on (same announce-on-change pattern)
+  const [patientBillingEnabled, setPatientBillingEnabled] = useState(false);
+  useEffect(() => {
+    if (!token) return;
+    fetchPatientBillingEnabled(process.env.NEXT_PUBLIC_API_URL, token)
+      .then(setPatientBillingEnabled)
+      .catch(() => {});
+    const onChange = (e) => setPatientBillingEnabled(Boolean(e.detail?.enabled));
+    window.addEventListener(PATIENT_BILLING_SETTING_EVENT, onChange);
+    return () => window.removeEventListener(PATIENT_BILLING_SETTING_EVENT, onChange);
+  }, [token]);
+  const featureOn = { taskReport: taskReportEnabled, patientBilling: patientBillingEnabled };
 
   // ✅ Build the single unified notify map
   const notifyMap = buildNotifyMap(counts);
