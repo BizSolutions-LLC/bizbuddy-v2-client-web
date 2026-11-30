@@ -9,7 +9,7 @@
 // The page shows only while Configurations → Trial Features → Clock-out documentation is on.
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ClipboardList, RefreshCw, X, ExternalLink, Download, Loader2, Search } from "lucide-react";
+import { ClipboardList, RefreshCw, X, ExternalLink, Download, Loader2, Search, FileSpreadsheet } from "lucide-react";
 import { toast, Toaster } from "sonner";
 import useAuthStore from "@/store/useAuthStore";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -27,6 +27,7 @@ import {
 import { downloadServerReport, openServerReport } from "@/lib/reportDownload";
 import { getResponse } from "@/lib/taskReportFormsApi";
 import { Badge } from "@/components/ui/badge";
+import TaskResponsesExport from "./TaskResponsesExport"; // BB-156
 import { AnswerList } from "../../TaskReportForms/TaskReportFormFields";
 import { ResponseStatusBadge, ResponsePdfButtons } from "../../TaskReportForms/TaskReportFormAnswerDialog";
 
@@ -56,6 +57,7 @@ export default function EmployeeTaskReports() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState(null);
   const [pdfBusy, setPdfBusy] = useState(null);
+  const [exportOpen, setExportOpen] = useState(false); // BB-156: questionnaire responses → Excel
 
   // ── Setting ──
   useEffect(() => {
@@ -146,9 +148,17 @@ export default function EmployeeTaskReports() {
         </p>
       </div>
       {enabled && (
-        <Button variant="outline" onClick={() => loadList(rangeError ? range : pending)} disabled={loading}>
-          <RefreshCw className={loading ? "animate-spin" : ""} /> Refresh
-        </Button>
+        <div className="flex items-center gap-2 flex-wrap">
+          {/* BB-156: every questionnaire answer in one spreadsheet (server-built .xlsx) */}
+          {type !== "freeform" && (
+            <Button variant="outline" onClick={() => setExportOpen(true)} disabled={!range.from || !range.to} className="gap-2">
+              <FileSpreadsheet className="w-4 h-4 text-green-700" /> Download responses (Excel)
+            </Button>
+          )}
+          <Button variant="outline" onClick={() => loadList(rangeError ? range : pending)} disabled={loading}>
+            <RefreshCw className={loading ? "animate-spin" : ""} /> Refresh
+          </Button>
+        </div>
       )}
     </div>
   );
@@ -182,30 +192,40 @@ export default function EmployeeTaskReports() {
     <div className="p-4 sm:p-6 space-y-5 max-w-7xl mx-auto">
       <Toaster position="top-center" />
       {header}
+      <TaskResponsesExport
+        open={exportOpen}
+        onOpenChange={setExportOpen}
+        API={API}
+        token={token}
+        range={range}
+        department={department}
+        search={search}
+        reports={reports}
+      />
 
       {/* Filters */}
       <Card>
         <CardContent className="pt-6">
-          <div className="flex flex-wrap items-end gap-3">
-            <div className="space-y-1">
-              <Label htmlFor="tr-from" className="text-xs">From</Label>
-              <Input id="tr-from" type="date" value={pending.from} max={pending.to || undefined}
-                onChange={(e) => setPending((p) => ({ ...p, from: e.target.value }))} className="w-40" />
+          <div className="flex flex-wrap items-end gap-x-4 gap-y-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="tr-from" className="block text-xs font-medium text-muted-foreground">Date range</Label>
+              <div className="flex items-center gap-2">
+                <Input id="tr-from" type="date" aria-label="From" value={pending.from} max={pending.to || undefined}
+                  onChange={(e) => setPending((p) => ({ ...p, from: e.target.value }))} className="w-40" />
+                <span className="text-muted-foreground text-sm">–</span>
+                <Input id="tr-to" type="date" aria-label="To" value={pending.to} min={pending.from || undefined}
+                  onChange={(e) => setPending((p) => ({ ...p, to: e.target.value }))} className="w-40" />
+                <Button
+                  className="bg-orange-500 hover:bg-orange-600 text-white"
+                  onClick={() => loadList(pending)}
+                  disabled={loading || Boolean(rangeError) || !rangeDirty}
+                >
+                  Apply
+                </Button>
+              </div>
             </div>
-            <div className="space-y-1">
-              <Label htmlFor="tr-to" className="text-xs">To</Label>
-              <Input id="tr-to" type="date" value={pending.to} min={pending.from || undefined}
-                onChange={(e) => setPending((p) => ({ ...p, to: e.target.value }))} className="w-40" />
-            </div>
-            <Button
-              className="bg-orange-500 hover:bg-orange-600 text-white"
-              onClick={() => loadList(pending)}
-              disabled={loading || Boolean(rangeError) || !rangeDirty}
-            >
-              Apply
-            </Button>
-            <div className="space-y-1">
-              <Label className="text-xs">Type</Label>
+            <div className="space-y-1.5">
+              <Label className="block text-xs font-medium text-muted-foreground">Type</Label>
               <Select value={type} onValueChange={setType}>
                 <SelectTrigger className="w-44"><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -215,8 +235,8 @@ export default function EmployeeTaskReports() {
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1">
-              <Label className="text-xs">Department</Label>
+            <div className="space-y-1.5">
+              <Label className="block text-xs font-medium text-muted-foreground">Department</Label>
               <Select value={department} onValueChange={setDepartment}>
                 <SelectTrigger className="w-48"><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -225,8 +245,8 @@ export default function EmployeeTaskReports() {
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1 flex-1 min-w-[12rem]">
-              <Label htmlFor="tr-search" className="text-xs">Employee</Label>
+            <div className="space-y-1.5 flex-1 min-w-[12rem]">
+              <Label htmlFor="tr-search" className="block text-xs font-medium text-muted-foreground">Employee</Label>
               <div className="relative">
                 <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                 <Input id="tr-search" value={search} onChange={(e) => setSearch(e.target.value)}
