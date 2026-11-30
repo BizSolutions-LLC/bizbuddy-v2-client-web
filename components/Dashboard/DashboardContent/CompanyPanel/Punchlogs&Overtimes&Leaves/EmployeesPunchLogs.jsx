@@ -74,6 +74,7 @@ import ColumnSelector from "@/components/common/ColumnSelector";
 import CutoffDateRangeFilter, { periodRangeKey, groupPeriodsByRange, groupStatus } from "@/components/common/CutoffDateRangeFilter";
 import TableSkeleton from "@/components/common/TableSkeleton";
 import { downloadServerReport } from "@/lib/reportDownload";
+import { fetchPatientBillingEnabled, listPatients, patientName } from "@/lib/patientsApi"; // BB-154 Patient Hours
 import { Textarea } from "@/components/ui/textarea";
 import { fromZonedTime } from "date-fns-tz";
 import ImportPunchLogs from "./ImportPunchLogs";
@@ -1133,11 +1134,17 @@ const GenerateReportModal = ({
   cutoffPeriods = [],
   generating,
   onGenerate,
+  patientBilling = false, // BB-154: Patient Hours (billing) only while patient billing is on
+  patients = [],          // active patients for its filter
 }) => {
   const [reportType,    setReportType]    = useState("xlsx-detail");
+  const [patientFilter, setPatientFilter] = useState("all"); // BB-154: "all" | "unassigned" | patientId
   const [reportFrom,    setReportFrom]    = useState(defaultFrom);
   const [reportTo,      setReportTo]      = useState(defaultTo);
   const [cutoffId,      setCutoffId]      = useState(defaultCutoffId); // periodRangeKey, or "all"
+  const isPatientReport = reportType === "xlsx-patient";
+  const patientDays = reportFrom && reportTo ? Math.round((Date.parse(`${reportTo}T00:00:00Z`) - Date.parse(`${reportFrom}T00:00:00Z`)) / 86400000) + 1 : 0;
+  const patientRangeError = isPatientReport && patientDays > 62 ? "Patient Hours covers at most 62 days (one column per day)." : null;
 
   const cutoffGroups = useMemo(() => groupPeriodsByRange(cutoffPeriods), [cutoffPeriods]);
   const selectedGroup = useMemo(
@@ -1148,6 +1155,7 @@ const GenerateReportModal = ({
   useEffect(() => {
     if (open) {
       setReportType("xlsx-detail");
+      setPatientFilter("all");
       // Inherit whatever cutoff the main table is currently filtered to — the report's
       // own dropdown used to always reset to "all", silently ignoring a locked cutoff
       // the admin had already selected on the page, which was the actual bug: the report
@@ -1219,9 +1227,35 @@ const GenerateReportModal = ({
                       <FileSpreadsheet className="h-3.5 w-3.5 text-blue-500" /> Excel — Payroll Grid
                     </span>
                   </SelectItem>
+                  {patientBilling && (
+                    <SelectItem value="xlsx-patient">
+                      <span className="flex items-center gap-2">
+                        <FileSpreadsheet className="h-3.5 w-3.5 text-orange-500" /> Excel — Patient Hours (billing)
+                      </span>
+                    </SelectItem>
+                  )}
                 </SelectContent>
               </Select>
             </div>
+
+            {/* BB-154: Patient Hours — which patient */}
+            {isPatientReport && (
+              <div className="space-y-1.5">
+                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Patient</p>
+                <Select value={patientFilter} onValueChange={setPatientFilter}>
+                  <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent className="max-h-60">
+                    <SelectItem value="all">All patients</SelectItem>
+                    <SelectItem value="unassigned">Unassigned (no patient on the shift)</SelectItem>
+                    {patients.map((pt) => <SelectItem key={pt.id} value={pt.id}>{patientName(pt)}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                <p className="text-[11px] text-muted-foreground">
+                  Billable = approved hours (the same numbers payroll uses). Not billable yet = still pending in cutoff review.
+                  Excluded punches count nowhere.
+                </p>
+              </div>
+            )}
 
             {/* Date Range */}
             <div className="space-y-3">
@@ -1288,17 +1322,20 @@ const GenerateReportModal = ({
         </ScrollArea>
 
         <div className="border-t pt-3 space-y-3">
+          {patientRangeError && <p className="text-xs text-destructive">{patientRangeError}</p>}
           <p className="text-xs text-muted-foreground flex items-center gap-1.5">
             <Info className="w-3 h-3 shrink-0" />
-            {selectedGroup && ["locked", "processed", "partial"].includes(groupStatus(selectedGroup))
+            {isPatientReport
+              ? "Patient Hours for the dates above, using your current Employee / Department filters. The patient comes from each punch's shift template."
+              : selectedGroup && ["locked", "processed", "partial"].includes(groupStatus(selectedGroup))
               ? "Reviewed/approved cutoff data is used for locked departments in this period (live data for any not yet locked) — Employee / Status filters still apply."
               : "Fresh data is fetched for the exact dates above, using your current Employee / Department / Status filters."}
           </p>
           <DialogFooter className="gap-2">
             <Button variant="outline" onClick={() => onOpenChange(false)} disabled={generating}>Cancel</Button>
             <Button
-              onClick={() => onGenerate({ type: reportType, from: reportFrom, to: reportTo, cutoffId, cutoffPeriodIds: selectedGroup?.periods.map((p) => p.id) })}
-              disabled={generating || !reportFrom || !reportTo}
+              onClick={() => onGenerate({ type: reportType, from: reportFrom, to: reportTo, cutoffId, cutoffPeriodIds: selectedGroup?.periods.map((p) => p.id), patientId: patientFilter })}
+              disabled={generating || !reportFrom || !reportTo || Boolean(patientRangeError)}
               className="bg-orange-500 hover:bg-orange-600 text-white"
             >
               {generating
@@ -1318,6 +1355,19 @@ const GenerateReportModal = ({
 export default function EmployeesPunchLogs() {
   const { token } = useAuthStore();
   const API_URL = process.env.NEXT_PUBLIC_API_URL;
+
+  // BB-154: Patient Hours report — only while patient billing is on (active patients for its filter)
+  const [patientBilling, setPatientBilling] = useState(false);
+  const [reportPatients, setReportPatients] = useState([]);
+  useEffect(() => {
+    if (!token) return;
+    fetchPatientBillingEnabled(API_URL, token)
+      .then((on) => {
+        setPatientBilling(on);
+        if (on) listPatients(API_URL, token, { status: "active" }).then(setReportPatients).catch(() => setReportPatients([]));
+      })
+      .catch(() => setPatientBilling(false));
+  }, [token]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const [companyTimezone, setCompanyTimezone] = useState("UTC");
 
@@ -1740,9 +1790,21 @@ export default function EmployeesPunchLogs() {
   const showReviewedNote = listMeta?.basis === "reviewed" || listMeta?.basis === "partial";
 
   // ── Generate report (modal handler) ──────────────────────────────────────────
-  const handleGenerateReport = async ({ type, from, to, cutoffId, cutoffPeriodIds }) => {
+  const handleGenerateReport = async ({ type, from, to, cutoffId, cutoffPeriodIds, patientId }) => {
     setGenerating(true);
     try {
+      // BB-154: Patient Hours (billing) — its own endpoint. A cutoff group can span departments, so its dates are sent.
+      if (type === "xlsx-patient") {
+        const p = new URLSearchParams({ from, to });
+        if (patientId && patientId !== "all") p.set("patientId", patientId); // a patient id or "unassigned"
+        if (filters.departmentId !== "all") p.set("departmentId", filters.departmentId);
+        const ids = (filters.employeeIds || []).filter((id) => id !== "all");
+        if (ids.length) p.set("employeeIds", ids.join(","));
+        const filename = await downloadServerReport({ apiUrl: API_URL, token, path: `/api/reports/patient-hours?${p}`, fallbackFilename: `patient-hours_${from}_to_${to}.xlsx` });
+        toast.success(filename);
+        setGenerateModalOpen(false);
+        return;
+      }
       // BB-119: every report is built on the server in the company time zone.
       const format = type === "pdf" ? "pdf" : type === "xlsx-payroll" ? "payroll" : "xlsx";
       const p = new URLSearchParams({ format, scope: "team" });
@@ -2871,6 +2933,8 @@ export default function EmployeesPunchLogs() {
         cutoffPeriods={cutoffPeriods}
         generating={generating}
         onGenerate={handleGenerateReport}
+        patientBilling={patientBilling}
+        patients={reportPatients}
       />
 
       <ImportPunchLogs

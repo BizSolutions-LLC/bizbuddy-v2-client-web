@@ -32,7 +32,7 @@ import {
 import {
   getForm, createForm, updateForm, duplicateForm, archiveForm, restoreForm,
   FORM_LIMITS, QUESTION_TYPES, isChoiceType, questionTypeLabel, newTempId,
-  toFormPayload, validateForm, hasErrors, listAssignments, deleteAssignment, scopeRank,
+  toFormPayload, validateForm, hasErrors, listAssignments, deleteAssignment, scopeRank, scopeOrderText,
 } from "@/lib/taskReportFormsApi";
 import { AssignFormDialog, AssignmentTarget, RemoveAssignmentDialog, targetText } from "./TaskReportFormAssignments";
 import { useFormsAccess, FORMS_BASE, DuplicateFormDialog, formatWhen } from "./TaskReportForms";
@@ -95,7 +95,8 @@ export default function TaskReportFormEditor({ formId }) {
   const [dupName, setDupName] = useState("");
   // BB-129 phase 2: assignments of this form
   const [assignOpen, setAssignOpen] = useState(false);
-  const [allAssignments, setAllAssignments] = useState([]); // every rule, for "replaces …" hints
+  const [allAssignments, setAllAssignments] = useState([]); // every rule, for "replaces …" hints (+ BB-155 conflicts)
+  const [allScopes, setAllScopes] = useState([]);           // BB-155: scope tabs from the server
   const [removeAssignment, setRemoveAssignment] = useState(null);
   const [removingAssignment, setRemovingAssignment] = useState(false);
   const lastAddedRef = useRef(null);
@@ -250,15 +251,22 @@ export default function TaskReportFormEditor({ formId }) {
 
   // ── Assignments (BB-129 phase 2) ──
   // Only the assignment list is refreshed, so unsaved edits to the questions are kept.
+  // BB-155: every assignment (with conflicts[] / inactive) and the scope tabs come from GET /assignments
+  const loadAllAssignments = () =>
+    listAssignments(API, token)
+      .then((r) => { setAllAssignments(r.data); setAllScopes(r.scopes || []); })
+      .catch(() => setAllAssignments([]));
+  useEffect(() => { if (token && form?.id) loadAllAssignments(); }, [token, form?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const refreshAssignments = async () => {
     try {
       const fresh = await getForm(API, token, form.id);
       setForm((prev) => ({ ...prev, assignments: fresh.assignments, responseCount: fresh.responseCount, canDelete: fresh.canDelete }));
     } catch (e) { toast.error(e.message); }
+    loadAllAssignments();
   };
   const openAssign = () => {
     setAssignOpen(true);
-    listAssignments(API, token).then((r) => setAllAssignments(r.data)).catch(() => setAllAssignments([]));
+    loadAllAssignments();
   };
   const onRemoveAssignment = async () => {
     setRemovingAssignment(true);
@@ -270,7 +278,9 @@ export default function TaskReportFormEditor({ formId }) {
     } catch (e) { toast.error(e.message); }
     setRemovingAssignment(false);
   };
+  const fullById = new Map(allAssignments.map((a) => [a.id, a]));
   const assignments = [...(form?.assignments || [])]
+    .map((a) => ({ ...a, conflicts: fullById.get(a.id)?.conflicts, inactive: fullById.get(a.id)?.inactive }))
     .sort((a, b) => scopeRank(a.scope) - scopeRank(b.scope) || targetText(a).localeCompare(targetText(b)));
 
   // ── Render ──
@@ -378,7 +388,7 @@ export default function TaskReportFormEditor({ formId }) {
                 <p className="text-xs text-muted-foreground">
                   {archived
                     ? "Archived forms are skipped. These assignments apply again once it's restored."
-                    : "Most specific wins: shift → employee → department → everyone."}
+                    : `Most specific wins: ${scopeOrderText(allScopes)}.`}
                 </p>
               </div>
               {!archived && (
@@ -525,6 +535,7 @@ export default function TaskReportFormEditor({ formId }) {
           onOpenChange={setAssignOpen}
           fixedForm={{ id: form.id, name: form.name }}
           assignments={allAssignments}
+          scopes={allScopes}
           onAssigned={() => { setAssignOpen(false); refreshAssignments(); }}
         />
       )}
