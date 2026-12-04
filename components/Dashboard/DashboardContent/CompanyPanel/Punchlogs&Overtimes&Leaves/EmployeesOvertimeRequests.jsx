@@ -25,6 +25,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { fmtMMDDYYYY_hhmma } from "@/lib/dateTimeFormatter";
 import CutoffDateRangeFilter, { periodRangeKey } from "@/components/common/CutoffDateRangeFilter";
+import OtAheadRequestsAdmin from "./OtAheadRequestsAdmin"; // BB-161
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL;
 
@@ -279,6 +280,9 @@ export default function EmployeesOvertimeRequests() {
           </div>
         ))}
       </div>
+
+      {/* BB-161: OT requests made during the shift (pre-approval mode only) */}
+      <OtAheadRequestsAdmin API_URL={API_URL} token={token} myUserId={user?.id || user?.userId || null} />
 
       {/* REQUESTS TABLE */}
       <div style={BOX}>

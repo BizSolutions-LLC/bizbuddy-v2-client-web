@@ -5,6 +5,7 @@
 import { useEffect, useState, useRef, useCallback } from "react";
 import Link from "next/link";
 import useAuthStore from "@/store/useAuthStore";
+import OtAheadRequests from "./OtAheadRequests"; // BB-161: OT pre-approval, request during today's shift
 import { toast, Toaster } from "sonner";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -176,6 +177,12 @@ export default function Punch() {
 
   // BB-141: web punching turned off by face capture (page is view only)
   const [webPunchOff, setWebPunchOff] = useState(false);
+  // BB-162: company setting "Driver/Aide punch types" (off by default; on for PadPro).
+  // Off → no Driver/Aide choice at clock-in/out, every punch is Regular.
+  const [driverAideOn, setDriverAideOn] = useState(false);
+  // BB-161: "Request OT" shows once the employee has punched in today (company zone)
+  const [lastTimeInMs, setLastTimeInMs] = useState(null);
+  const [punchCompanyTz, setPunchCompanyTz] = useState(null);
   // BB-141: questionnaire answered before clock-out ({ form, shiftName } | null)
   const [preClockOutForm, setPreClockOutForm]             = useState(null);
   const [preClockOutSubmitting, setPreClockOutSubmitting] = useState(false);
@@ -208,7 +215,7 @@ export default function Punch() {
   const isDriver = employeeInfo.isDriver;
 
   // Non-driver DayCare employee — the only group that sees the Early/Late modal
-  const isDayCareNonDriver = isDayCare && !isDriver;
+  const isDayCareNonDriver = isDayCare && driverAideOn && !isDriver;
 
   // Auto-lunch is due when: timed in, threshold crossed, no lunch started or taken yet
   const autoLunchDue =
@@ -295,6 +302,8 @@ export default function Punch() {
           setDriverAideThresholdMinutes(threshold);
         }
         setWebPunchOff(faceCaptureApplies(settingsRes?.data)); // BB-141
+        setDriverAideOn(settingsRes?.data?.driverAideEnabled === true); // BB-162
+        setPunchCompanyTz(settingsRes?.data?.timezone || null); // BB-161
         const assignmentWindow = settingsRes?.data?.shiftAssignmentWindowMinutes;
         if (typeof assignmentWindow === "number" && assignmentWindow > 0) {
           setShiftAssignmentWindowMinutes(assignmentWindow);
@@ -327,6 +336,9 @@ export default function Punch() {
       });
       const d = await res.json();
       if (res.ok && Array.isArray(d.data)) {
+        // BB-161: latest clock-in, to know whether the employee punched in today
+        const lastIn = d.data.reduce((m, l) => Math.max(m, l?.timeIn ? +new Date(l.timeIn) : 0), 0);
+        setLastTimeInMs(lastIn || null);
         const active = d.data.find((l) => l.status);
         if (active) {
           setIsTimedIn(true);
@@ -401,7 +413,10 @@ export default function Punch() {
     try {
       const r = await fetch(`${API_URL}/api/company-settings`, { headers: { Authorization: `Bearer ${token}` } });
       const j = await r.json().catch(() => ({}));
-      if (r.ok) setWebPunchOff(faceCaptureApplies(j.data));
+      if (r.ok) {
+        setWebPunchOff(faceCaptureApplies(j.data));
+        setDriverAideOn(j.data?.driverAideEnabled === true); // BB-162
+      }
     } catch {}
   };
 
@@ -549,7 +564,7 @@ export default function Punch() {
   const handleTimeInLogic = () => {
     // Driver (DayCare) → always DRIVER_AIDE, no modal.
     // If punching within the shift assignment window, snap time to scheduled start.
-    if (isDayCare && isDriver) {
+    if (isDayCare && driverAideOn && isDriver) {
       const earlyMins = minutesEarlyForTimeIn();
       const withinWindow =
         !!todayShift?.scheduledStartMs &&
@@ -616,7 +631,7 @@ export default function Punch() {
     if (!open?.required) return false;
     setConfirmDialogOpen(false);
     setPreClockOutError(null);
-    setPreClockOutForm({ form: open.form, shiftName: open.shift?.name || null });
+    setPreClockOutForm({ form: open.form, shiftName: open.shift?.name || null, patient: open.patient || null }); // BB-158: patient prefills the signer's name
     return true;
   };
 
@@ -701,6 +716,7 @@ export default function Punch() {
       const now = Date.now();
       setIsTimedIn(true);
       setTimeInAt(now);
+      setLastTimeInMs(now); // BB-161
       setElapsed(0);
       setActivePunchType(selectedPunchType ?? PUNCH_TYPES.REGULAR);
     } else {
@@ -1246,6 +1262,16 @@ export default function Punch() {
             </Card>
           </motion.div>
 
+          {/* BB-161: OT pre-approval, request OT for today (hidden in post-approval mode) */}
+          <OtAheadRequests
+            variant="punch"
+            API_URL={API_URL}
+            token={token}
+            isTimedIn={isTimedIn}
+            lastTimeInMs={lastTimeInMs}
+            companyTz={punchCompanyTz}
+          />
+
           {/* Today's Summary */}
           <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.2 }}>
             <Card className="border-2 shadow-lg bg-gradient-to-br from-white to-neutral-50 dark:from-neutral-900 dark:to-neutral-800">
@@ -1585,6 +1611,7 @@ export default function Punch() {
             open={Boolean(preClockOutForm)}
             form={preClockOutForm?.form}
             shiftName={preClockOutForm?.shiftName}
+            patient={preClockOutForm?.patient}
             submitting={preClockOutSubmitting}
             error={preClockOutError}
             onCancel={cancelPreClockOut}

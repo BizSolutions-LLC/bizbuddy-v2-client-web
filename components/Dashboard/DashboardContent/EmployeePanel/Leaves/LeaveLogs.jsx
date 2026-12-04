@@ -203,13 +203,35 @@ export default function EmployeeLeaveRequests() {
   // BB-124 (added task): company zone, so leave times only name their zone when it
   // differs (e.g. Manila shifts in a Los Angeles company). null → zone always shown.
   const [companyTz, setCompanyTz] = useState(null);
+  // BB-160: leave notice rule — days of notice when on, null when off
+  const [noticeDays, setNoticeDays] = useState(null);
   useEffect(() => {
     if (!token) return;
     fetch(`${API_URL}/api/company-settings`, { headers: { Authorization: `Bearer ${token}` } })
       .then((r) => (r.ok ? r.json() : Promise.reject()))
-      .then((j) => setCompanyTz(j?.data?.timezone || null))
-      .catch(() => setCompanyTz(null));
+      .then((j) => {
+        setCompanyTz(j?.data?.timezone || null);
+        const d = Number(j?.data?.leaveNoticeDays);
+        setNoticeDays(j?.data?.leaveNoticeEnabled === true && d >= 1 ? d : null);
+      })
+      .catch(() => { setCompanyTz(null); setNoticeDays(null); });
   }, [token]);
+
+  // BB-160: earliest From date = today in the company zone + notice days ("YYYY-MM-DD")
+  const noticeEarliest = useMemo(() => {
+    if (!noticeDays) return null;
+    let today;
+    try { today = new Date().toLocaleDateString("en-CA", companyTz ? { timeZone: companyTz } : undefined); }
+    catch { today = new Date().toLocaleDateString("en-CA"); }
+    const [y, m, d] = today.split("-").map(Number);
+    return new Date(Date.UTC(y, m - 1, d + noticeDays)).toISOString().slice(0, 10);
+  }, [noticeDays, companyTz]);
+  const noticeEarliestLabel = noticeEarliest
+    ? new Date(`${noticeEarliest}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" })
+    : "";
+  const noticeText = noticeDays
+    ? `Leave must be filed at least ${noticeDays === 1 ? "1 day" : `${noticeDays} days`} ahead (from ${noticeEarliestLabel}).`
+    : "";
 
   // Day breakdown grouped by date (BB-045 split days), and the times shared by every day
   const dayGroups = useMemo(() => Object.values(
@@ -659,6 +681,7 @@ export default function EmployeeLeaveRequests() {
     if (!leaveType)  errs.leaveType  = "Leave type is required";
     if (!approverId) errs.approverId = "Approver is required";
     if (!startDate)  errs.startDate  = "Start date is required";
+    else if (noticeEarliest && startDate < noticeEarliest) errs.startDate = noticeText; // BB-160
     if (!endDate)    errs.endDate    = "End date is required";
     if (startDate && endDate && new Date(startDate) > new Date(endDate))
       errs.endDate = "End date must be after start date";
@@ -706,6 +729,16 @@ export default function EmployeeLeaveRequests() {
       });
       const data = await res.json();
       // BB-124: leave overlaps a punch — keep the form open and list the days
+      // BB-160: leave notice rule — keep the form, move From to the earliest allowed date
+      if (data.code === "LEAVE_NOTICE_REQUIRED") {
+        if (data.earliestDate) {
+          setStartDate(data.earliestDate);
+          if (endDate && endDate < data.earliestDate) setEndDate(data.earliestDate);
+        }
+        setErrors((er) => ({ ...er, startDate: data.message }));
+        toast.error(data.message ?? "Leave must be filed further ahead.");
+        return;
+      }
       if (res.status === 409 && data.code === "LEAVE_OVERLAPS_PUNCH") {
         setSubmitConflicts(Array.isArray(data.conflicts) ? data.conflicts : []);
         toast.error(data.message ?? "This leave overlaps time you already punched.");
@@ -1402,6 +1435,7 @@ export default function EmployeeLeaveRequests() {
                 <input
                   type="date"
                   value={startDate}
+                  min={noticeEarliest || undefined}
                   onChange={e => { setStartDate(e.target.value); setErrors(er => ({ ...er, startDate: undefined })); }}
                   style={{ ...INPUT_BASE, border: `0.5px solid ${errors.startDate ? "#ef4444" : "#d0d0d0"}` }}
                 />
@@ -1422,6 +1456,10 @@ export default function EmployeeLeaveRequests() {
                 <p style={{ fontSize: 11, color: "#ef4444", display: "flex", alignItems: "center", gap: 3 }}>
                   <AlertCircle size={11} />{errors.startDate}
                 </p>
+              )}
+              {/* BB-160: leave notice rule hint */}
+              {noticeText && !errors.startDate && (
+                <p className="text-[11px] text-muted-foreground">{noticeText}</p>
               )}
             </div>
 

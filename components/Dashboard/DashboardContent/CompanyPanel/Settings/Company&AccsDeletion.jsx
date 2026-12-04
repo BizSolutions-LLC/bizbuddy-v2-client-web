@@ -1,252 +1,182 @@
 // components/Dashboard/DashboardContent/CompanyPanel/Settings/Company&AccsDeletion.jsx
-/* eslint-disable react-hooks/exhaustive-deps */
 "use client";
+// BB-131: Configurations → Delete company (Danger zone), GitHub-style.
+// The page no longer deletes anything. "Request deletion" sends a message to the BizBuddy team
+// through the same endpoint as the website's Contact us form (POST /api/public/contact), with the
+// company, its ID and who asked; the team confirms with the owner by email before deleting.
+// The old DELETE /api/account/delete call was removed from the client (Carlo, 2026-12-04).
+// If the message can't be sent, the dialog offers a pre-filled email instead.
 
-import { useState } from "react";
-import useAuthStore from "@/store/useAuthStore";
+import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, CheckCircle2, Loader2, Mail } from "lucide-react";
 import { toast, Toaster } from "sonner";
+import useAuthStore from "@/store/useAuthStore";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
-import { AlertCircle, AlertTriangle, Trash2, Shield, CheckCircle2 } from "lucide-react";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { motion, AnimatePresence } from "framer-motion";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { CONTACT_EMAIL, mailtoHref, sendContactRequest } from "@/lib/contactRequest";
 
-export default function CompanyAndAccsDeletion() {
-  const { token, logout } = useAuthStore();
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const [isConfirmOpen, setIsConfirmOpen] = useState(false);
-  const [confirmText, setConfirmText] = useState("");
+const API = process.env.NEXT_PUBLIC_API_URL; // profile only; the request goes through lib/contactRequest
+const CONFIRM_TEXT = "delete my company";
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-  const handleDeleteAccount = async () => {
-    setLoading(true);
+const requestText = ({ company, requester, email, reason }) => [
+  "Sent from Configurations → Delete company.",
+  "",
+  `Company: ${company?.name || "—"}`,
+  `Company ID: ${company?.id || "—"}`,
+  `Requested by: ${requester || "—"} <${email}>`,
+  `Sent: ${new Date().toISOString()}`,
+  "",
+  "Reason:",
+  reason?.trim() || "(none given)",
+  "",
+  "Please confirm with the company owner before deleting anything.",
+].join("\n");
+
+export default function CompanyAndAccsDeletion({ embedded = false } = {}) {
+  const { token } = useAuthStore();
+  const [me, setMe] = useState(null); // { company, name, email }
+  const [open, setOpen] = useState(false);
+  const [email, setEmail] = useState("");
+  const [reason, setReason] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const startedAt = useRef(Date.now()); // the contact endpoint's "too fast" check
+
+  useEffect(() => {
+    if (!token) return;
+    fetch(`${API}/api/account/profile`, { headers: { Authorization: `Bearer ${token}` } })
+      .then((r) => r.json())
+      .then((j) => {
+        const d = j?.data || {};
+        const name = [d.profile?.firstName, d.profile?.lastName].filter(Boolean).join(" ");
+        setMe({ company: d.company || null, name, email: d.user?.email || "" });
+      })
+      .catch(() => setMe({ company: null, name: "", email: "" }));
+  }, [token]);
+
+  const openDialog = () => {
+    setEmail(me?.email || "");
+    setReason("");
+    setConfirm("");
+    setFailed(false);
+    setOpen(true);
+  };
+
+  const emailOk = EMAIL_RE.test(email.trim());
+  const ready = emailOk && confirm.trim().toLowerCase() === CONFIRM_TEXT && !sending;
+  const subject = `Company deletion request: ${me?.company?.name || "my company"}`;
+  const message = requestText({ company: me?.company, requester: me?.name, email: email.trim(), reason });
+  const mailto = mailtoHref(subject, message);
+
+  const send = async () => {
+    if (!ready) return;
+    setSending(true);
+    setFailed(false);
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/account/delete`, {
-        method: "DELETE",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
+      await sendContactRequest({
+        name: me?.name, email: email.trim(), company: me?.company?.name, subject, body: message, startedAt: startedAt.current,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.message || "Failed to delete account.");
-        toast.message(data.message || "Failed to delete account.", {
-          icon: <AlertCircle className="h-5 w-5 text-red-500" />,
-          duration: 5000,
-        });
-        setLoading(false);
-        return;
-      }
-      toast.message("Account deleted successfully.", {
-        icon: <CheckCircle2 className="h-5 w-5 text-orange-500" />,
-      });
-      logout();
-    } catch (err) {
-      setError(err.message || "Failed to delete account.");
-      toast.message(err.message || "Failed to delete account.", {
-        icon: <AlertCircle className="h-5 w-5 text-red-500" />,
-        duration: 5000,
-      });
-    } finally {
-      setLoading(false);
-      setIsConfirmOpen(false);
+      setSent(true);
+      setOpen(false);
+      toast.success("Deletion request sent");
+    } catch {
+      setFailed(true);
     }
+    setSending(false);
   };
 
   return (
-    <TooltipProvider delayDuration={300}>
-      <div className="max-w-full mx-auto p-4 lg:px-10 px-2 space-y-8">
-        <Toaster position="top-center" />
-        <div className="flex items-center gap-2 mb-2">
-          <h2 className="text-2xl md:text-3xl font-bold tracking-tight flex items-center gap-2">
-            <Shield className="h-7 w-7 text-orange-500" />
-            Company & Accounts Deletion
-          </h2>
+    <div className={embedded ? "space-y-6" : "p-4 sm:p-6 max-w-5xl mx-auto space-y-6"}>
+      <Toaster position="top-center" />
+      {!embedded && <h2 className="text-2xl font-semibold">Delete company</h2>}
+
+      <section className="rounded-md border border-red-300 dark:border-red-900 divide-y divide-red-200 dark:divide-red-900/60">
+        <div className="space-y-3 px-4 py-4">
+          <div>
+            <p className="font-semibold">Delete this company</p>
+            <p className="text-sm text-muted-foreground mt-0.5">
+              Removes {me?.company?.name ? <strong className="text-foreground">{me.company.name}</strong> : "the company"} and
+              everything in it: employee accounts, punches, schedules, leave, payroll records, settings and the subscription.
+              It can&apos;t be undone. Send a request and our team will confirm with you by email before anything is deleted.
+            </p>
+          </div>
+          <Button
+            variant="outline"
+            onClick={openDialog}
+            disabled={sent}
+            className="border-red-300 text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950/40"
+          >
+            {sent ? "Request sent" : "Request deletion"}
+          </Button>
         </div>
+        {sent && (
+          <div className="flex items-start gap-2 px-4 py-3 text-sm">
+            <CheckCircle2 className="h-4 w-4 mt-0.5 text-green-600 shrink-0" />
+            <span>
+              Your request is with the BizBuddy team. We&apos;ll reply to <strong>{email.trim()}</strong> to confirm before
+              deleting anything. Nothing has changed yet: the company keeps working until then.
+            </span>
+          </div>
+        )}
+      </section>
 
-        <motion.div
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.3, ease: "easeOut" }}
-        >
-          <Card className="border-2 shadow-md overflow-hidden dark:border-white/10">
-            <div className="h-1 w-full bg-red-500"></div>
-            <CardHeader className="pb-2">
-              <CardTitle className="flex items-center gap-2">
-                <div className="p-2 rounded-full bg-red-500/10 text-red-500 dark:bg-red-500/20 dark:text-red-500">
-                  <AlertTriangle className="h-5 w-5" />
-                </div>
-                Company & Accounts Deletion
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-6 pt-4">
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                transition={{ duration: 0.4, delay: 0.1 }}
-                className="flex items-start space-x-4 p-4 bg-red-500/10 dark:bg-red-500/5 rounded-lg border border-red-200 dark:border-red-500/20"
-              >
-                <AlertCircle className="h-6 w-6 text-red-500 dark:text-red-400 flex-shrink-0 mt-0.5" />
-                <div className="space-y-2">
-                  <h3 className="font-semibold text-red-700 dark:text-red-400">Warning: This action cannot be undone</h3>
-                  <p className="text-neutral-700 dark:text-neutral-300 text-sm">Deleting your account will permanently remove:</p>
-                  <ul className="list-disc pl-5 text-sm text-neutral-600 dark:text-neutral-400 space-y-1">
-                    <li>Your company profile and all associated data</li>
-                    <li>All user accounts connected to your company</li>
-                    <li>All active subscriptions and payment information</li>
-                    <li>All historical data, settings, and preferences</li>
-                  </ul>
-                </div>
-              </motion.div>
+      <Dialog open={open} onOpenChange={(o) => { if (!sending) setOpen(o); }}>
+        <DialogContent className="w-[92vw] sm:max-w-[480px]">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-red-600" /> Request company deletion
+            </DialogTitle>
+            <DialogDescription>
+              This sends a request to the BizBuddy team. Nothing is deleted now; we&apos;ll confirm with you by email first.
+            </DialogDescription>
+          </DialogHeader>
 
-              <AnimatePresence>
-                {error && (
-                  <motion.div
-                    initial={{ opacity: 0, height: 0 }}
-                    animate={{ opacity: 1, height: "auto" }}
-                    exit={{ opacity: 0, height: 0 }}
-                    transition={{ duration: 0.2 }}
-                    className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg overflow-hidden"
-                  >
-                    <p className="text-sm text-red-600 dark:text-red-400 flex items-center">
-                      <AlertCircle className="h-4 w-4 mr-2 flex-shrink-0" />
-                      {error}
-                    </p>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </CardContent>
-            <CardFooter className="p-6 pt-0">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <motion.div whileHover={{ scale: 1.01 }} whileTap={{ scale: 0.98 }} className="w-full">
-                    <Button
-                      onClick={() => setIsConfirmOpen(true)}
-                      variant="destructive"
-                      className="w-full bg-red-500 hover:bg-red-600 text-white rounded-md font-semibold py-2.5 flex items-center justify-center gap-2"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                      Delete Account
-                    </Button>
-                  </motion.div>
-                </TooltipTrigger>
-                <TooltipContent>
-                  <p>This action cannot be undone</p>
-                </TooltipContent>
-              </Tooltip>
-            </CardFooter>
-          </Card>
-        </motion.div>
+          <div className="space-y-4">
+            <div className="rounded-md border px-3 py-2 text-sm">
+              <span className="text-muted-foreground">Company:</span> <strong>{me?.company?.name || "—"}</strong>
+              {me?.company?.id && <span className="block text-xs text-muted-foreground font-mono mt-0.5">{me.company.id}</span>}
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="del-email" className="text-xs">Reply to</Label>
+              <Input id="del-email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com"
+                className={email && !emailOk ? "border-destructive" : ""} />
+              {email && !emailOk && <p className="text-xs text-destructive">Enter a valid email address.</p>}
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="del-reason" className="text-xs">Reason (optional)</Label>
+              <Textarea id="del-reason" rows={3} maxLength={2000} value={reason} onChange={(e) => setReason(e.target.value)}
+                placeholder="Tell us why, or anything we should know first." />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="del-confirm" className="text-xs">
+                Type <strong>{CONFIRM_TEXT}</strong> to confirm
+              </Label>
+              <Input id="del-confirm" value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder={CONFIRM_TEXT} autoComplete="off" />
+            </div>
+            {failed && (
+              <div className="rounded-md border border-red-200 dark:border-red-900 px-3 py-2 text-sm space-y-1">
+                <p className="text-destructive">We couldn&apos;t send the request right now.</p>
+                <a href={mailto} className="inline-flex items-center gap-1.5 font-medium text-orange-600 hover:underline">
+                  <Mail className="h-4 w-4" /> Email it to {CONTACT_EMAIL} instead
+                </a>
+              </div>
+            )}
+          </div>
 
-        <AnimatePresence>
-          {isConfirmOpen && (
-            <Dialog open={isConfirmOpen} onOpenChange={setIsConfirmOpen}>
-              <DialogContent className="sm:max-w-md p-0 overflow-hidden">
-                <div className="h-1 w-full bg-red-500"></div>
-                <motion.div
-                  initial={{ opacity: 0, scale: 0.95 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.95 }}
-                  transition={{ duration: 0.2, ease: "easeOut" }}
-                  className="p-6"
-                >
-                  <DialogHeader>
-                    <DialogTitle className="text-red-600 dark:text-red-400 flex items-center gap-2">
-                      <AlertTriangle className="h-5 w-5" />
-                      Confirm Company & Accounts Deletion
-                    </DialogTitle>
-                    <DialogDescription>
-                      This action is permanent and cannot be reversed. All your data will be permanently deleted.
-                    </DialogDescription>
-                  </DialogHeader>
-
-                  <div className="space-y-4 py-4">
-                    <motion.div
-                      initial={{ opacity: 0, y: 5 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ delay: 0.1, duration: 0.2 }}
-                      className="bg-amber-500/10 dark:bg-amber-500/5 p-3 rounded-md border border-amber-200 dark:border-amber-500/20"
-                    >
-                      <p className="text-sm text-amber-800 dark:text-amber-400">
-                        To confirm, please type <strong>delete my account</strong> in the field below.
-                      </p>
-                    </motion.div>
-
-                    <motion.div
-                      initial={{ opacity: 0, y: 5 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ delay: 0.2, duration: 0.2 }}
-                    >
-                      <Input
-                        value={confirmText}
-                        onChange={(e) => setConfirmText(e.target.value)}
-                        placeholder="delete my account"
-                        className="border-red-200 dark:border-red-800 focus:ring-red-500"
-                      />
-                    </motion.div>
-                  </div>
-
-                  <DialogFooter className="flex flex-col-reverse sm:flex-row sm:justify-between sm:space-x-2">
-                    <motion.div whileTap={{ scale: 0.97 }}>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        onClick={() => setIsConfirmOpen(false)}
-                        className="mt-2 sm:mt-0 border-orange-500/30 text-orange-700 hover:bg-orange-500/10 dark:border-orange-500/30 dark:text-orange-400 dark:hover:bg-orange-500/20"
-                      >
-                        Cancel
-                      </Button>
-                    </motion.div>
-                    <motion.div
-                      whileHover={confirmText === "delete my account" && !loading ? { scale: 1.02 } : {}}
-                      whileTap={confirmText === "delete my account" && !loading ? { scale: 0.98 } : {}}
-                    >
-                      <Button
-                        type="button"
-                        disabled={confirmText !== "delete my account" || loading}
-                        onClick={handleDeleteAccount}
-                        variant="destructive"
-                        className="bg-red-600 hover:bg-red-700"
-                      >
-                        {loading ? (
-                          <span className="flex items-center">
-                            <svg
-                              className="animate-spin -ml-1 mr-3 h-4 w-4 text-white"
-                              xmlns="http://www.w3.org/2000/svg"
-                              fill="none"
-                              viewBox="0 0 24 24"
-                            >
-                              <circle
-                                className="opacity-25"
-                                cx="12"
-                                cy="12"
-                                r="10"
-                                stroke="currentColor"
-                                strokeWidth="4"
-                              ></circle>
-                              <path
-                                className="opacity-75"
-                                fill="currentColor"
-                                d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                              ></path>
-                            </svg>
-                            Deleting...
-                          </span>
-                        ) : (
-                          "Permanently Delete Account"
-                        )}
-                      </Button>
-                    </motion.div>
-                  </DialogFooter>
-                </motion.div>
-              </DialogContent>
-            </Dialog>
-          )}
-        </AnimatePresence>
-      </div>
-    </TooltipProvider>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setOpen(false)} disabled={sending}>Cancel</Button>
+            <Button onClick={send} disabled={!ready} className="bg-red-600 hover:bg-red-700 text-white gap-1.5">
+              {sending && <Loader2 className="h-4 w-4 animate-spin" />} Send request
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
   );
 }

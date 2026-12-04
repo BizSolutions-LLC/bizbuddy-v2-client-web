@@ -1374,6 +1374,9 @@ export default function EmployeesPunchLogs() {
   const [companyId, setCompanyId] = useState(null);
   const [companyType, setCompanyType] = useState(null);
   const isDayCare = companyType === "DAYCARE";
+  // BB-162: company setting "Driver/Aide punch types" (off by default, on for PadPro).
+  // Off → no new Driver/Aide punch types; old ones still display as before.
+  const [driverAideOn, setDriverAideOn] = useState(false);
   const [cutoffPeriods,    setCutoffPeriods]    = useState([]);
   const [selectedCutoffId, setSelectedCutoffId] = useState("all");
 
@@ -1500,7 +1503,8 @@ export default function EmployeesPunchLogs() {
   // Backtrack import is DayCare-only — B&C companies are rejected server-side (400), so hide
   // the entry point entirely rather than let the admin hit that error, same as other
   // Driver/Aide-only features gated by isDayCare elsewhere in this file.
-  const canBacktrackImport = canEdit && isDayCare;
+  // BB-162: also needs the Driver/Aide setting on (server refuses backtrack import when off).
+  const canBacktrackImport = canEdit && isDayCare && driverAideOn;
 
   const employeeNameMap = useMemo(() => {
     const map = {};
@@ -1573,6 +1577,7 @@ export default function EmployeesPunchLogs() {
       ]);
 
       if (cSet.ok) {
+        setDriverAideOn(cJ.data?.driverAideEnabled === true); // BB-162
         const raw = cJ.data?.minimumLunchMinutes;
         setMinLunchMins(raw === null ? 0 : raw ?? 60);
         const tz = cJ.data?.timezone || cJ.data?.companyTimezone || "America/Los_Angeles";
@@ -1934,7 +1939,8 @@ export default function EmployeesPunchLogs() {
         body: JSON.stringify({ punchType: editPunchTypeVal }),
       });
       const j = await res.json();
-      if (!res.ok) throw new Error(j.message || "Update failed");
+      // BB-162: 400 DRIVER_AIDE_OFF when the setting was turned off meanwhile — show the server's message
+      if (!res.ok) throw new Error(j.message || j.error || "Update failed");
       toast.success("Punch type updated");
       setEditPunchTypeOpen(false); setEditPunchTypeLog(null);
       await fetchTimelogs();
@@ -2940,7 +2946,7 @@ export default function EmployeesPunchLogs() {
       <ImportPunchLogs
         open={importModalOpen}
         onOpenChange={setImportModalOpen}
-        isDayCare={isDayCare}
+        isDayCare={isDayCare && driverAideOn} // BB-162: template hint lists Driver/Aide types only when on
         currentUserRole={currentUserRole}
         onImportComplete={refreshAll}
         employees={employees}
@@ -3085,9 +3091,16 @@ export default function EmployeesPunchLogs() {
                   <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="REGULAR"><span className="flex items-center gap-2"><UserCheck className="h-3.5 w-3.5 text-purple-500" />Regular</span></SelectItem>
-                    <SelectItem value="DRIVER_AIDE"><span className="flex items-center gap-2"><Car className="h-3.5 w-3.5 text-blue-500" />Driver/Aide (Full)</span></SelectItem>
-                    <SelectItem value="DRIVER_AIDE_AM"><span className="flex items-center gap-2"><Car className="h-3.5 w-3.5 text-blue-500" />Driver AM only</span></SelectItem>
-                    <SelectItem value="DRIVER_AIDE_PM"><span className="flex items-center gap-2"><Car className="h-3.5 w-3.5 text-blue-500" />Driver PM only</span></SelectItem>
+                    {/* BB-162: Driver/Aide types only while the setting is on. When off, an old
+                        Driver/Aide punch still shows its current type (disabled) so it can be
+                        moved to Regular or Training. */}
+                    {[
+                      ["DRIVER_AIDE",    "Driver/Aide (Full)"],
+                      ["DRIVER_AIDE_AM", "Driver AM only"],
+                      ["DRIVER_AIDE_PM", "Driver PM only"],
+                    ].filter(([v]) => driverAideOn || editPunchTypeLog.punchType === v).map(([v, label]) => (
+                      <SelectItem key={v} value={v} disabled={!driverAideOn}><span className="flex items-center gap-2"><Car className="h-3.5 w-3.5 text-blue-500" />{label}</span></SelectItem>
+                    ))}
                     <SelectItem value="TRAINING"><span className="flex items-center gap-2"><BookOpen className="h-3.5 w-3.5 text-green-500" />Training</span></SelectItem>
                   </SelectContent>
                 </Select>
@@ -3096,7 +3109,7 @@ export default function EmployeesPunchLogs() {
           )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setEditPunchTypeOpen(false)}>Cancel</Button>
-            <Button onClick={submitEditPunchType} disabled={savingPunchType} className="bg-blue-500 hover:bg-blue-600">
+            <Button onClick={submitEditPunchType} disabled={savingPunchType || (!driverAideOn && String(editPunchTypeVal).startsWith("DRIVER_AIDE"))} className="bg-blue-500 hover:bg-blue-600">
               {savingPunchType ? "Saving…" : "Save"}
             </Button>
           </DialogFooter>

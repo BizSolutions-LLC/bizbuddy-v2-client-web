@@ -93,6 +93,8 @@ export default function ModernEmployees() {
   const API = process.env.NEXT_PUBLIC_API_URL;
   const [companyId, setCompanyId] = useState(null);
   const isDayCare = companyId ? DAYCARE_COMPANY_IDS.includes(companyId) : false;
+  // BB-162: the "Driver Schedule" switch only matters while Driver/Aide punch types are on
+  const [driverAideOn, setDriverAideOn] = useState(false);
 
   const [employees, setEmployees] = useState([]);
   const [departments, setDepartments] = useState([]);
@@ -433,6 +435,10 @@ export default function ModernEmployees() {
     fetch(`${API}/api/company/me`, { headers: { Authorization: `Bearer ${token}` } })
       .then((r) => r.json())
       .then((j) => { if (j.data?.id) setCompanyId(j.data.id); })
+      .catch(() => {});
+    fetch(`${API}/api/company-settings`, { headers: { Authorization: `Bearer ${token}` } })
+      .then((r) => r.json())
+      .then((j) => setDriverAideOn(j.data?.driverAideEnabled === true)) // BB-162
       .catch(() => {});
   }, [token]);
 
@@ -1342,7 +1348,7 @@ export default function ModernEmployees() {
                   </div>
                 </div>
 
-                {isDayCare && (
+                {isDayCare && driverAideOn && (
                   <div className="pt-2 border-t dark:border-white/10">
                     <p className="text-xs font-semibold text-orange-500 uppercase tracking-wide mb-3">DayCare Settings</p>
                     <div className="flex items-center justify-between">

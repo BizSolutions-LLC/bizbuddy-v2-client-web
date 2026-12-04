@@ -89,7 +89,7 @@ function StepRow({ step, titles, expanded, onToggle, isNext, busy, act, isLocked
               </Button>
             )}
             {target && locked && (
-              <Button size="sm" variant="outline" className="h-8" onClick={() => onGo("/dashboard/company/subscription")}>
+              <Button size="sm" variant="outline" className="h-8" onClick={() => onGo("/dashboard/company/configurations/subscription")}>
                 <Lock className="w-3.5 h-3.5 mr-1" /> Upgrade to {locked.requiredPlan}
               </Button>
             )}

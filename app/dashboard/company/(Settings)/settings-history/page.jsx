@@ -1,16 +1,10 @@
 // app/dashboard/company/(Settings)/settings-history/page.jsx
-// BB-151: Settings History (admin / superadmin only)
-
-import SettingsHistory from "@/components/Dashboard/DashboardContent/CompanyPanel/Settings/SettingsHistory";
-import DashboardSkeleton from "@/app/dashboard/DashboardSkeleton";
-import { Suspense } from "react";
+// BB-131: moved into Configurations; old links keep working.
+import { redirect } from "next/navigation";
+import { withQuery } from "@/lib/settingsRedirect";
 
 export const dynamic = "force-dynamic";
 
-export default function SettingsHistoryPage() {
-  return (
-    <Suspense fallback={<DashboardSkeleton />}>
-      <SettingsHistory />
-    </Suspense>
-  );
+export default async function Page({ searchParams }) {
+  redirect(withQuery("/dashboard/company/configurations/history", await searchParams));
 }

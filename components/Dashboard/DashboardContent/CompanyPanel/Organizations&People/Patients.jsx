@@ -1,6 +1,6 @@
 // components/Dashboard/DashboardContent/CompanyPanel/Organizations&People/Patients.jsx
 // BB-154 (patient billing, slice 1): the company's patients — a number + a short name, used on shift templates.
-// Only while Configurations → Trial Features → Patient billing is on (else the server answers PATIENT_BILLING_OFF).
+// Only while Configurations → Features → Patient billing is on (else the server answers PATIENT_BILLING_OFF).
 // Admins add / edit / set inactive / delete; supervisors view only. Patient records are health information:
 // initials or a short name only, never full names or medical details.
 "use client";
@@ -202,8 +202,8 @@ export default function Patients() {
             <p className="font-semibold">Patient billing is off</p>
             <p className="text-sm text-muted-foreground">
               {isAdmin
-                ? <>Turn it on in <Link href="/dashboard/company/configurations?tab=trial-features" className="text-orange-600 hover:underline">Configurations → Trial Features</Link>.</>
-                : "Ask an admin to turn it on in Configurations → Trial Features."}
+                ? <>Turn it on in <Link href="/dashboard/company/configurations/features" className="text-orange-600 hover:underline">Configurations → Features</Link>.</>
+                : "Ask an admin to turn it on in Configurations → Features."}
             </p>
           </CardContent>
         </Card>

@@ -60,6 +60,7 @@ app/
 │
 ├── (home)/                     # Public informational pages
 │   ├── account-deletion/
+│   ├── biometric-policy/      # Biometric Data Policy (BB-166); general wording, no "patients", the organization collects
 │   ├── contact/
 │   ├── faq/
 │   ├── pricing/
@@ -95,16 +96,16 @@ app/
 │   │   │   └── schedules/
 │   │   ├── (Settings)/
 │   │   │   ├── profile/
-│   │   │   ├── subscription/
-│   │   │   ├── configurations/
-│   │   │   ├── leave-settings/
-│   │   │   ├── settings-history/   # Settings → History: who changed which company setting (admins, BB-151)
-│   │   │   └── deletion/
+│   │   │   ├── configurations/     # BB-131: GitHub-style shell (layout.jsx → SettingsShell), every setting is a section:
+│   │   │   │                       # [section]/ (time, overtime, breaks, fixed-hours, daycare, leave, features,
+│   │   │   │                       # notifications, history, subscription, deletion) + clock-out-forms(/[id]);
+│   │   │   │                       # page.jsx redirects ?tab= → section. Catalog: lib/settingsCatalog.js
+│   │   │   └── subscription/, leave-settings/, settings-history/, deletion/, clock-out-forms/  # redirects only (query kept)
 │   │   ├── contest-requests/
 │   │   ├── cutoff-periods/[id]/review/
 │   │   ├── employee-map/       # Locations → Employee Map: Clock-in/out | Routes | Live (admins) tabs (BB-128)
 │   │   ├── employee-schedules/ # Redirect → /dashboard/company/schedules (merged in BB-135)
-│   │   └── notifications/
+│   │   └── notifications/      # redirect → configurations/notifications (BB-131)
 │   │
 │   ├── employee/               # Role: Employee (self-service)
 │   │   ├── (A_Overview)/overview/
@@ -258,6 +259,9 @@ lib/
 ├── socketService.js            # Socket.io connection and event handlers
 ├── companySetupApi.js          # Setup guide checklist calls: get, skip, review, dismiss, reopen (BB-115)
 ├── contestTimes.js             # Contest request time math in the company zone: build times, overnight, change/flags, locked cutoff (BB-123)
+├── contactRequest.js          # Plan-change / deletion requests via POST /api/public/contact + mailto fallback (BB-131)
+├── otRequestsApi.js           # OT approval mode calls: pre-approval requests for today, approve/reject (BB-161)
+├── settingsCatalog.js         # Configurations sections, groups, plan/role rules, New badges (BB-131)
 ├── leaveWindows.js             # Leave day time windows: compact line, hover text, "every day" check; zone only when ≠ company zone (BB-124)
 ├── systemAdminFetch.js         # All system-admin API calls: Bearer token, 401 → sign-in (BB-110)
 ├── systemAgent.js              # B. Buddy (isSystemAgent) helpers: route guard lists, 403 messages (BB-110)

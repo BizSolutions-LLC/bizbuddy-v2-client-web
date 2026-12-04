@@ -225,17 +225,17 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const people = (n) => (n === 1 ? "1 person" : `${n} people`);
 
 const ALL = "all";
-const RANGES = [
+export const RANGES = [
   { weeks: 1, label: "1 week" },
   { weeks: 2, label: "2 weeks" },
 ];
-const DENSITIES = [
+export const DENSITIES = [
   { id: "comfortable", label: "Comfortable" },
   { id: "compact", label: "Compact" },
 ];
 
 // Small segmented control on the Button primitive
-function Segmented({ options, value, onChange, getId = (o) => o.id }) {
+export function Segmented({ options, value, onChange, getId = (o) => o.id }) {
   return (
     <div className="inline-flex rounded-md border p-0.5 gap-0.5" role="group">
       {options.map((o) => {
@@ -284,12 +284,22 @@ const OtPopover = ({ trigger, children }) => (
   </Popover>
 );
 
-export default function SchedulesRosterView({ employees = [], departments = [], token, API_URL, onOtRuleChange }) {
+// BB-159: `shared` (optional) = { rangeStart, setRangeStart, weeks, setWeeks, density, setDensity,
+// departmentId, setDepartmentId } held by Schedules.jsx, so Employees | Patients keep the same place.
+export default function SchedulesRosterView({ employees = [], departments = [], token, API_URL, onOtRuleChange, shared }) {
   const [companyTimezone, setCompanyTimezone] = useState(null);
-  const [rangeStart, setRangeStart] = useState(null); // "YYYY-MM-DD" (a Sunday)
-  const [weeks, setWeeks] = useState(1);
-  const [density, setDensity] = useState("comfortable");
-  const [departmentId, setDepartmentId] = useState(ALL);
+  const [ownRangeStart, setOwnRangeStart] = useState(null); // "YYYY-MM-DD" (a Sunday)
+  const [ownWeeks, setOwnWeeks] = useState(1);
+  const [ownDensity, setOwnDensity] = useState("comfortable");
+  const [ownDepartmentId, setOwnDepartmentId] = useState(ALL);
+  const rangeStart = shared ? shared.rangeStart : ownRangeStart;
+  const setRangeStart = shared ? shared.setRangeStart : setOwnRangeStart;
+  const weeks = shared ? shared.weeks : ownWeeks;
+  const setWeeks = shared ? shared.setWeeks : setOwnWeeks;
+  const density = shared ? shared.density : ownDensity;
+  const setDensity = shared ? shared.setDensity : setOwnDensity;
+  const departmentId = shared ? shared.departmentId : ownDepartmentId;
+  const setDepartmentId = shared ? shared.setDepartmentId : setOwnDepartmentId;
   const [search, setSearch] = useState("");
   const [userShifts, setUserShifts] = useState([]);
   const [ot, setOt] = useState(null); // otProjection from the server (BB-135 part 2)
@@ -318,7 +328,7 @@ export default function SchedulesRosterView({ employees = [], departments = [], 
 
   useEffect(() => {
     if (todayStr && !rangeStart) setRangeStart(weekOf(todayStr));
-  }, [todayStr, rangeStart]);
+  }, [todayStr, rangeStart]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const days = useMemo(() => {
     if (!rangeStart) return [];

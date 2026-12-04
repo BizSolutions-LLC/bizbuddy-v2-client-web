@@ -6,7 +6,7 @@
 // (rows with kind "form"), whatever the current mode, so nothing submitted disappears.
 // Supervisors see their department + direct reports, admins the whole company (the server
 // decides). Drafts never show here. Left: list; right: the selected report, closed explicitly.
-// The page shows only while Configurations → Trial Features → Clock-out documentation is on.
+// The page shows only while Configurations → Features → Clock-out documentation is on.
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ClipboardList, RefreshCw, X, ExternalLink, Download, Loader2, Search, FileSpreadsheet } from "lucide-react";
@@ -121,6 +121,15 @@ export default function EmployeeTaskReports() {
     return () => { cancelled = true; };
   }, [selected, token, API]);
 
+  // BB-158: signature links last 5 minutes; when one fails, fetch fresh links for the open response only
+  const refreshSignatures = useCallback(async () => {
+    if (!selected || selected.kind !== "form") return;
+    try {
+      const d = await getResponse(API, token, selected.id);
+      setDetail((cur) => (cur && cur.id === d?.id ? { ...cur, signatures: d?.signatures || {} } : cur));
+    } catch { /* the image shows "couldn't be loaded" */ }
+  }, [selected, token, API]);
+
   const pdf = async (mode) => {
     if (!selected || selected.kind !== "freeform") return; // questionnaires use ResponsePdfButtons
     setPdfBusy(mode);
@@ -180,7 +189,7 @@ export default function EmployeeTaskReports() {
           <CardContent className="py-10 text-center space-y-1">
             <p className="font-medium">Clock-out documentation is turned off.</p>
             <p className="text-sm text-muted-foreground">
-              An admin can turn it on in Configurations → Trial Features.
+              An admin can turn it on in Configurations → Features.
             </p>
           </CardContent>
         </Card>
@@ -352,7 +361,7 @@ export default function EmployeeTaskReports() {
               ) : detailError ? (
                 <p className="text-sm text-destructive">{detailError}</p>
               ) : detail?.kind === "form" ? (
-                <FormResponseDetail detail={detail} apiUrl={API} token={token} />
+                <FormResponseDetail detail={detail} apiUrl={API} token={token} onSignatureExpired={refreshSignatures} />
               ) : detail ? (
                 <>
                   <div className="text-sm">
@@ -421,7 +430,7 @@ export default function EmployeeTaskReports() {
 
 // BB-129 phase 2: one questionnaire answer set (GET /api/task-report-forms/responses/:id), view only.
 // PDF (section 10) only once submitted; drafts never reach this page and Incomplete has none.
-function FormResponseDetail({ detail, apiUrl, token }) {
+function FormResponseDetail({ detail, apiUrl, token, onSignatureExpired }) {
   const tz = detail.timeZone;
   return (
     <>
@@ -466,7 +475,13 @@ function FormResponseDetail({ detail, apiUrl, token }) {
         <p className="text-xs text-muted-foreground mb-2">
           {detail.answeredCount ?? Object.keys(detail.answers || {}).length} of {detail.questionCount ?? detail.form?.questions?.length ?? 0} answered
         </p>
-        <AnswerList questions={detail.form?.questions || []} answers={detail.answers || {}} />
+        <AnswerList
+          questions={detail.form?.questions || []}
+          answers={detail.answers || {}}
+          signatures={detail.signatures}
+          timeZone={tz}
+          onSignatureExpired={onSignatureExpired}
+        />
       </div>
     </>
   );

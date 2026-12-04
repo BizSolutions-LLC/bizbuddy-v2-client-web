@@ -31,7 +31,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import {
   getForm, createForm, updateForm, duplicateForm, archiveForm, restoreForm,
-  FORM_LIMITS, QUESTION_TYPES, isChoiceType, questionTypeLabel, newTempId,
+  FORM_LIMITS, QUESTION_TYPES, isChoiceType, questionTypeLabel, newTempId, SIGNATURE_DEFAULT_HELP,
   toFormPayload, validateForm, hasErrors, listAssignments, deleteAssignment, scopeRank, scopeOrderText,
 } from "@/lib/taskReportFormsApi";
 import { AssignFormDialog, AssignmentTarget, RemoveAssignmentDialog, targetText } from "./TaskReportFormAssignments";
@@ -59,7 +59,7 @@ const newQuestion = (type) => ({
   id: newTempId(),
   type,
   label: "",
-  helpText: "",
+  helpText: type === "signature" ? SIGNATURE_DEFAULT_HELP : "", // BB-158
   required: false,
   options: isChoiceType(type) ? ["Option 1"] : [],
 });
@@ -183,7 +183,9 @@ export default function TaskReportFormEditor({ formId }) {
   const changeType = (q, type) => {
     // Keep typed options when switching between choice types; seed one when switching to a choice type.
     const options = isChoiceType(type) && q.options.length === 0 ? ["Option 1"] : q.options;
-    patchQ(q.id, { type, options });
+    // BB-158: a new Signature question gets the default help text (only if it has none)
+    const helpText = type === "signature" && !(q.helpText || "").trim() ? SIGNATURE_DEFAULT_HELP : q.helpText;
+    patchQ(q.id, { type, options, helpText });
   };
 
   // ── Save ──

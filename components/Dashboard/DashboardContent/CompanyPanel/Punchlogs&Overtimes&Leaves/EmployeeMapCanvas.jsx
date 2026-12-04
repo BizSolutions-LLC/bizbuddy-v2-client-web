@@ -290,7 +290,7 @@ function RouteLayer({ tracks, intervalMinutes, singleDay, dimmed = false }) {
   return tracks.map((t) => {
     const pts = t.points || [];
     const color = safeColor(t.color);
-    const { solid, gaps, jumps } = splitTrack(pts, intervalMinutes);
+    const { solid, gaps, jumps } = splitTrack(pts, intervalMinutes, t.gaps); // BB-163: stops stay solid
     const last = pts.length - 1;
     // BB-128 follow-up: stops along the route ("Stayed 1 hr, 20 min"), from the points only
     const stops = findStops(pts);
@@ -313,10 +313,11 @@ function RouteLayer({ tracks, intervalMinutes, singleDay, dimmed = false }) {
         {solid.map((run, i) => (
           <Polyline key={`s${i}`} positions={run} pathOptions={{ color, weight: 3, opacity: dimmed ? 0.25 : 0.85 }} />
         ))}
-        {/* No location for a while: drawn solid like the route (Carlo, 2026-11-26); the hover says it's a straight line */}
+        {/* BB-163: no updates from the phone for a while — dashed in the route colour (was solid since
+            2026-11-26): a straight line between the two points around the gap, real route unknown */}
         {gaps.map((seg, i) => (
-          <Polyline key={`g${i}`} positions={seg} pathOptions={{ color, weight: 3, opacity: dimmed ? 0.25 : 0.85 }}>
-            <Tooltip sticky>No location recorded here; straight line between two points</Tooltip>
+          <Polyline key={`g${i}`} positions={seg} pathOptions={{ color, weight: 3, opacity: dimmed ? 0.25 : 0.85, dashArray: "6 8" }}>
+            <Tooltip sticky>No updates from the phone here: straight line, real route unknown</Tooltip>
           </Polyline>
         ))}
         {/* BB-128 2b: impossible moves — dashed red, never part of the route line */}
@@ -577,7 +578,7 @@ export default function EmployeeMapCanvas({
   const tile = Object.hasOwn(BASEMAPS, basemap || "") ? BASEMAPS[basemap] : BASEMAPS[DEFAULT_BASEMAP];
   const sites = data?.sites || [];
   const tracks = useMemo(() => (mode === "routes" ? data?.tracks || [] : []), [data, mode]);
-  const intervalMinutes = data?.summary?.intervalMinutes || 5;
+  const intervalMinutes = data?.summary?.intervalMinutes || 1; // BB-163: every minute for every company
   const heat = mode === "punches" ? data?.heat || [] : [];
   const points = useMemo(
     () =>

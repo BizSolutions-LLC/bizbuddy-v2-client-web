@@ -11,13 +11,15 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ANSWER_LIMITS, fmtAnswer } from "@/lib/taskReportFormsApi";
+import SignatureField, { StoredSignature } from "./SignatureField"; // BB-158
 
 // Question heading + input. `error` is a message shown under the input.
-export function QuestionField({ q, index, value, onChange, disabled = false, error }) {
+// `signature` (BB-158, signature questions only): { patient, url, timeZone, onExpired }.
+export function QuestionField({ q, index, value, onChange, disabled = false, error, signature }) {
   return (
     <div className="space-y-2" id={`answer-${q.id}`}>
       <QuestionHeading q={q} index={index} />
-      <QuestionInput q={q} value={value} onChange={onChange} disabled={disabled} invalid={Boolean(error)} />
+      <QuestionInput q={q} value={value} onChange={onChange} disabled={disabled} invalid={Boolean(error)} signature={signature} />
       {error && <p className="text-xs text-destructive">{error}</p>}
     </div>
   );
@@ -36,7 +38,7 @@ export function QuestionHeading({ q, index }) {
   );
 }
 
-export function QuestionInput({ q, value, onChange, disabled = false, invalid = false }) {
+export function QuestionInput({ q, value, onChange, disabled = false, invalid = false, signature }) {
   const options = (q.options || []).map((o) => String(o).trim()).filter(Boolean);
   const bad = invalid ? "border-destructive" : "";
   switch (q.type) {
@@ -129,22 +131,42 @@ export function QuestionInput({ q, value, onChange, disabled = false, invalid = 
           </SelectContent>
         </Select>
       );
+    case "signature":
+      return (
+        <SignatureField
+          q={q}
+          value={value}
+          onChange={onChange}
+          disabled={disabled}
+          invalid={invalid}
+          patient={signature?.patient}
+          signatureUrl={signature?.url}
+          timeZone={signature?.timeZone}
+          onSignatureExpired={signature?.onExpired}
+        />
+      );
     default:
       return <p className="text-xs text-muted-foreground">Unknown question type: {q.type}</p>;
   }
 }
 
 // Read-only list of questions and the answers given (server answer values).
-export function AnswerList({ questions, answers }) {
+// BB-158: `signatures` = the response's { [questionId]: { url, expiresAt } } (5-minute private links),
+// `timeZone` = company zone for the signed time, `onSignatureExpired` = fetch fresh links.
+export function AnswerList({ questions, answers, signatures, timeZone, onSignatureExpired }) {
   if (!questions?.length) return <p className="text-sm text-muted-foreground">This form has no questions.</p>;
   return (
     <ol className="space-y-4">
       {questions.map((q, i) => {
-        const shown = fmtAnswer(q, answers?.[q.id]);
+        const shown = fmtAnswer(q, answers?.[q.id], timeZone);
         return (
           <li key={q.id} className="text-sm space-y-1">
             <QuestionHeading q={q} index={i} />
-            {shown === null
+            {q.type === "signature" && shown !== null ? (
+              <div className="pl-4">
+                <StoredSignature v={answers[q.id]} url={signatures?.[q.id]?.url} timeZone={timeZone} onExpired={onSignatureExpired} />
+              </div>
+            ) : shown === null
               ? <p className="text-muted-foreground italic pl-4">No answer</p>
               : <p className="whitespace-pre-wrap pl-4">{shown}</p>}
           </li>

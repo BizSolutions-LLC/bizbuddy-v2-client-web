@@ -85,6 +85,9 @@ import {
   useCutoffReview,
   SyncOverlay,
   CutoffReviewDialogs,
+  OtPreApprovalContext, // BB-161
+  OtRequestLine,        // BB-161
+  OtRuleNote,           // BB-161
 } from "./cutoffReviewShared";
 import { FacePhotoProvider, FacePhotoIcons, FacePhotoViewer } from "./cutoffFacePhotos"; // BB-141
 import { CutoffHistoryButton } from "./cutoffPeriodsShared"; // BB-149 follow-up
@@ -511,6 +514,7 @@ const TimelineRow = ({ rec, onApprove, onApproveOT, onApproveSchedule, onApprove
             ))}
           </div>
         )}
+        <OtRequestLine rec={rec} className="mt-1.5" />{/* BB-161 */}
       </td>
 
       {/* Hours */}
@@ -688,6 +692,7 @@ const PunchSubRow = ({ rec, onApprove, onApproveOT, onApproveSchedule, onApprove
             ))}
           </div>
         )}
+        <OtRequestLine rec={rec} className="mt-1.5" />{/* BB-161 */}
       </td>
       <td className="px-3 py-3 w-24 text-right align-top">
         {rec.isApproving ? (
@@ -1126,11 +1131,12 @@ const EmployeeCard = ({ emp, expanded, onToggle, onApprove, onApproveOT, onAppro
     (emp.otBlocks || []).forEach((block) => {
       const [y, m, d] = block.date.slice(0, 10).split("-").map(Number);
       const safeDate  = new Date(Date.UTC(y, m - 1, d, 12));
-      const formatted = safeDate.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: companyTimezone || "UTC" });
+      // block.date is a plain YYYY-MM-DD — format it as-is, never in the company or browser zone
+      const formatted = safeDate.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
       map[formatted] = block;
     });
     return map;
-  }, [emp.otBlocks, companyTimezone, isCutoffBasis]);
+  }, [emp.otBlocks, isCutoffBasis]);
 
   // DayCare only: single period-level OT block rendered at the bottom of the card
   const periodOTBlock = isCutoffBasis ? (emp.otBlocks?.[0] ?? null) : null;
@@ -1533,6 +1539,7 @@ export default function CutoffReview({ cutoffId }) {
   }
 
   return (
+    <OtPreApprovalContext.Provider value={r.otPre}>
     <FacePhotoProvider value={facePhotos}>
     <div className="flex flex-col min-h-screen bg-neutral-50 dark:bg-neutral-950">
       {/* BB-104: no Toaster was mounted on this route, so every toast here rendered nothing */}
@@ -1573,6 +1580,8 @@ export default function CutoffReview({ cutoffId }) {
 
       {/* Employee Cards */}
       <div className="flex-1 p-6 space-y-3">
+        {/* BB-161: the cap explained near the approve buttons */}
+        <OtRuleNote className="rounded-md border bg-card px-3 py-2" />
         {filteredEmployees.length === 0 ? (
           <div className="text-center py-24">
             <AlertCircle className="w-14 h-14 mx-auto text-neutral-200 mb-4" />
@@ -1633,5 +1642,6 @@ export default function CutoffReview({ cutoffId }) {
 
     </div>
     </FacePhotoProvider>
+    </OtPreApprovalContext.Provider>
   );
 }

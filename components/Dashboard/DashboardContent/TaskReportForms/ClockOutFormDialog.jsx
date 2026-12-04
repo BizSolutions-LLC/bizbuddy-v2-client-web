@@ -18,7 +18,8 @@ import { Separator } from "@/components/ui/separator";
 import { toAnswerPayload, validateAnswers, isAnswered } from "@/lib/taskReportFormsApi";
 import { QuestionField } from "./TaskReportFormFields";
 
-export default function ClockOutFormDialog({ open, form, shiftName, submitting, error, onCancel, onSubmit }) {
+// BB-158: `patient` (from /me/open) prefills the printed name of a signature question.
+export default function ClockOutFormDialog({ open, form, shiftName, patient, submitting, error, onCancel, onSubmit }) {
   const questions = useMemo(() => form?.questions || [], [form]);
   const [values, setValues] = useState({});
   const [errors, setErrors] = useState({}); // questionId → message
@@ -87,6 +88,7 @@ export default function ClockOutFormDialog({ open, form, shiftName, submitting, 
                   onChange={(v) => setValue(q.id, v)}
                   disabled={submitting}
                   error={errors[q.id]}
+                  signature={q.type === "signature" ? { patient } : undefined}
                 />
               </div>
             ))}

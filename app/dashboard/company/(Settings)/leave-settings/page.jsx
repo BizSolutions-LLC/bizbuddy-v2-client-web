@@ -1,15 +1,10 @@
 // app/dashboard/company/(Settings)/leave-settings/page.jsx
-
-import LeaveSettings from "@/components/Dashboard/DashboardContent/CompanyPanel/Settings/LeaveSettings";
-import DashboardSkeleton from "@/app/dashboard/DashboardSkeleton";
-import { Suspense } from "react";
+// BB-131: moved into Configurations; old links keep working.
+import { redirect } from "next/navigation";
+import { withQuery } from "@/lib/settingsRedirect";
 
 export const dynamic = "force-dynamic";
 
-export default function LeaveSettingsPage() {
-  return (
-    <Suspense fallback={<DashboardSkeleton />}>
-      <LeaveSettings />
-    </Suspense>
-  );
+export default async function Page({ searchParams }) {
+  redirect(withQuery("/dashboard/company/configurations/leave", await searchParams));
 }

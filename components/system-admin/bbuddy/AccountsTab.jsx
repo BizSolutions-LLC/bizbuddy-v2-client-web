@@ -9,7 +9,7 @@
 "use client";
 
 import { useState } from "react";
-import { Download, Plus } from "lucide-react";
+import { ChevronDown, Download, Plus } from "lucide-react";
 import { toast } from "sonner";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -27,12 +27,36 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { systemAdminDownload } from "@/lib/systemAdminFetch";
 import AddCompanySheet from "./AddCompanySheet";
 import { bbuddyFetch, formatDateTime } from "./api";
 
-const WORKBOOK_FALLBACK_NAME = "BizBuddy_New_Business_Requirements.xlsx";
+// Blank Excel forms a system admin sends to a prospect. BB-139 onboarding; BB-164 Sandata EVV
+// questionnaire (server: GET /api/system-admin/evv-workbook, static, no personal details asked).
+const WORKBOOKS = [
+  {
+    id: "onboarding",
+    label: "Onboarding workbook",
+    path: "/api/system-admin/onboarding-workbook",
+    fallbackName: "BizBuddy_New_Business_Requirements.xlsx",
+    help: "For a new business to fill in: company, admin, supervisors, employees, and optional departments, shifts, payroll, leave, holidays and locations. No passwords; each person gets a welcome email.",
+  },
+  {
+    id: "evv",
+    label: "Sandata EVV questionnaire",
+    path: "/api/system-admin/evv-workbook",
+    fallbackName: "BizBuddy_Sandata_EVV_Questionnaire.xlsx",
+    help: "For a prospect who wants visits sent to Sandata EVV: programs and service codes, current EVV setup, visits and corrections, payroll, billing and privacy. No patient or caregiver personal details.",
+  },
+];
 
 // The table primitive centres by default; this table reads left to right
 const HEAD = "text-left px-3";
@@ -53,16 +77,16 @@ export default function AccountsTab({ accounts, agents, loading, error, onChange
   const [adding, setAdding] = useState(false);
   const [setupFor, setSetupFor] = useState(null);
   const [settingUp, setSettingUp] = useState(false);
-  const [downloading, setDownloading] = useState(false);
+  const [downloading, setDownloading] = useState(null); // workbook id while downloading
 
-  const downloadWorkbook = async () => {
-    setDownloading(true);
+  const downloadWorkbook = async (wb) => {
+    setDownloading(wb.id);
     try {
-      await systemAdminDownload("/api/system-admin/onboarding-workbook", WORKBOOK_FALLBACK_NAME);
+      await systemAdminDownload(wb.path, wb.fallbackName);
     } catch (err) {
       toast.error(err.message);
     } finally {
-      setDownloading(false);
+      setDownloading(null);
     }
   };
 
@@ -105,20 +129,25 @@ export default function AccountsTab({ accounts, agents, loading, error, onChange
             </span>
           </CardTitle>
           <div className="flex items-center gap-2">
-            <TooltipProvider>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button size="sm" variant="outline" onClick={downloadWorkbook} disabled={downloading}>
-                    <Download /> {downloading ? "Downloading…" : "Onboarding workbook"}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent className="max-w-xs">
-                  Blank Excel form for a new business to fill in. Required: Company, Admin Account, Supervisors,
-                  Employees. Optional: Departments, Shifts &amp; Schedules, Payroll &amp; Cutoff, Leave, Holidays,
-                  Locations. No passwords are collected; each person gets a welcome email.
-                </TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button size="sm" variant="outline" disabled={Boolean(downloading)}>
+                  <Download /> {downloading ? "Downloading…" : "Workbooks"} <ChevronDown className="opacity-60" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-80">
+                <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+                  Blank Excel forms to send to a business
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                {WORKBOOKS.map((wb) => (
+                  <DropdownMenuItem key={wb.id} onSelect={() => downloadWorkbook(wb)} className="flex-col items-start gap-0.5">
+                    <span className="font-medium">{wb.label}</span>
+                    <span className="text-xs text-muted-foreground whitespace-normal">{wb.help}</span>
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
             <Button size="sm" onClick={() => setAdding(true)}>
               <Plus /> Add company
             </Button>

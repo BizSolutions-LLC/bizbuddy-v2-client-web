@@ -26,7 +26,6 @@ import {
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -63,6 +62,8 @@ import {
   OutdatedExportNote,
 } from "./cutoffPeriodsShared";
 import { CALENDAR_PREVIEW_ONLY as PREVIEW, PREVIEW_TIP, listViewHref } from "@/lib/cutoffCalendarPreview";
+import DepartmentPicker from "./DepartmentPicker";
+import { cutoffMatchesQuery, CutoffSearchBox } from "./CutoffSwitcher";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // HELPERS
@@ -324,7 +325,8 @@ export default function CutoffPeriodsCalendar() {
       if (deptFilter !== "all" && deptFilter !== "none" && p.departmentId !== deptFilter) return false;
       if (q) {
         const hay = `${getDepartmentName(p.departmentId)} ${formatRange(p.periodStart, p.periodEnd)} ${formatDate(p.periodStart)} ${formatDate(p.periodEnd)}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        // also a date inside the period ("Nov 5", "11/5", "2026-11-05")
+        if (!hay.includes(q) && !cutoffMatchesQuery(p, q, getDepartmentName(p.departmentId))) return false;
       }
       return true;
     });
@@ -529,6 +531,16 @@ export default function CutoffPeriodsCalendar() {
 
         {/* Department chips + search */}
         <div className="flex items-center justify-between gap-3 flex-wrap p-4 border-b border-neutral-200 dark:border-neutral-800">
+          {/* More than 4 departments: one searchable dropdown instead of a wrapping chip row */}
+          {departments.length > 4 ? (
+            <DepartmentPicker
+              departments={departments}
+              value={deptFilter}
+              onChange={(v) => { setDeptFilter(v); resetPaging(); }}
+              pending={deptPending}
+              noneLabel={getDepartmentName(null)}
+            />
+          ) : (
           <div className="flex items-center gap-2 flex-wrap">
             <button type="button" className={chipClass(deptFilter === "all")} onClick={() => { setDeptFilter("all"); resetPaging(); }}>
               All departments
@@ -548,15 +560,14 @@ export default function CutoffPeriodsCalendar() {
               {deptPending.none > 0 && chipCount(deptFilter === "none", deptPending.none)}
             </button>
           </div>
-          <div className="relative w-full sm:w-64">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-400" />
-            <Input
-              placeholder="Search department or date"
-              value={search}
-              onChange={(e) => { setSearch(e.target.value); resetPaging(); }}
-              className="pl-9 text-sm"
-            />
-          </div>
+          )}
+          <CutoffSearchBox
+            periods={startedPeriods}
+            getDepartmentName={getDepartmentName}
+            value={search}
+            onChange={(v) => { setSearch(v); resetPaging(); }}
+            onPick={goToReview}
+          />
         </div>
 
         {/* Table */}
@@ -668,6 +679,20 @@ export default function CutoffPeriodsCalendar() {
                                 ) : (
                                   <Button size="sm" variant="outline" onClick={() => goToReview(period)}>
                                     View
+                                  </Button>
+                                )}
+
+                                {/* BB-149 follow-up: reopen a processed cutoff, visible (also in ⋮) — admins only */}
+                                {canReopenRow && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="gap-1.5"
+                                    onClick={PREVIEW ? undefined : () => openReopen(period)}
+                                    disabled={PREVIEW}
+                                    title={PREVIEW ? PREVIEW_TIP : "Back to Open for corrections, with a reason"}
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" /> Reopen
                                   </Button>
                                 )}
 
