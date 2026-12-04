@@ -10,6 +10,7 @@ const PAGES = [
   { path: "/sign-up", priority: 0.5, changeFrequency: "yearly" },
   { path: "/privacy-policy", priority: 0.3, changeFrequency: "yearly" },
   { path: "/terms", priority: 0.3, changeFrequency: "yearly" },
+  { path: "/biometric-policy", priority: 0.3, changeFrequency: "yearly" },
   { path: "/account-deletion", priority: 0.2, changeFrequency: "yearly" },
 ];
 

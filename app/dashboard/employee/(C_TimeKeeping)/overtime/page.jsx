@@ -19,6 +19,7 @@ import {
 import { toast, Toaster } from "sonner";
 import useAuthStore from "@/store/useAuthStore";
 import { Skeleton } from "@/components/ui/skeleton";
+import OtAheadRequests from "@/components/Dashboard/DashboardContent/EmployeePanel/TimeKeeping/OtAheadRequests"; // BB-161
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL;
 const PER_PAGE = 10;
@@ -306,6 +307,9 @@ export default function EmployeeOvertimeRequests() {
         </h2>
         <p className="text-sm text-muted-foreground">View and track your overtime request history</p>
       </div>
+
+      {/* BB-161: own OT requests (pre-approval mode only); requesting happens on the Punch page */}
+      <OtAheadRequests variant="overtime" API_URL={API_URL} token={token} />
 
       {/* Metric cards */}
       {loading ? (

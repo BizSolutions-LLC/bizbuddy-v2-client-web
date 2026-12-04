@@ -26,6 +26,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Label } from "@/components/ui/label";
+import { NewBadge } from "./settingsUi"; // BB-131
 import { normalizeLeaveMatrixRow } from "@/lib/leaveBalanceUtils";
 import MultiSelect from "@/components/common/MultiSelect";
 import LeaveReportDialog from "./LeaveReportDialog";
@@ -41,8 +42,9 @@ const ICON_COLOR = {
 
 // ── Shared sub-components ────────────────────────────────────────────────────
 
+// BB-131: flat, GitHub-style sections — no orange top stripe any more
 function CardStripe() {
-  return <div className="h-[3px] w-full bg-orange-500" />;
+  return null;
 }
 
 function SectionIcon({ icon: Icon, color = "orange" }) {
@@ -463,7 +465,7 @@ function LeaveCreditsSettingsCard({ loading, settings, token, API, onSettingsCha
         body={setupBody}
         onApplied={onApplied}
       />
-      <Card className="border-[1.5px] shadow-md overflow-hidden">
+      <Card className="rounded-md border shadow-none overflow-hidden">
         <CardStripe />
         <CardHeader className="pb-2">
           <div className="flex items-center justify-between flex-wrap gap-3">
@@ -608,7 +610,7 @@ function LeaveApprovalCard({ loading, draft, setDraft }) {
   const enabled = draft?.multiApprovalEnabled ?? false;
 
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -676,7 +678,7 @@ function LeaveConflictCard({ loading, draft, setDraft }) {
   const enabled = draft?.leaveConflictAutoRevert ?? false;
 
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -725,6 +727,101 @@ function LeaveConflictCard({ loading, draft, setDraft }) {
                 </ul>
               </div>
             </div>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+// ── Leave Notice Card (BB-160) ───────────────────────────────────────────────
+// When on, a leave's From date must be at least `leaveNoticeDays` calendar days after today
+// (company zone). Every leave type and every role; checked only when a leave is filed.
+// Saved with the page's Save button. The server stores days; weeks are shown as days × 7.
+const NOTICE_MAX_DAYS = 365;
+function LeaveNoticeCard({ loading, draft, setDraft }) {
+  const enabled = draft?.leaveNoticeEnabled === true;
+  const days = draft?.leaveNoticeDays ?? 14;
+  const [unit, setUnit] = useState(null); // "days" | "weeks"; null = pick from the saved value
+  const shownUnit = unit ?? (days && days % 7 === 0 ? "weeks" : "days");
+  const shownValue = days == null ? "" : shownUnit === "weeks" ? days / 7 : days;
+  const daysText = days === 1 ? "1 day" : `${days ?? "—"} days`;
+  const setDays = (n) => setDraft((o) => ({ ...o, leaveNoticeDays: n }));
+  const invalid = enabled && !(Number.isInteger(days) && days >= 1 && days <= NOTICE_MAX_DAYS);
+
+  return (
+    <Card className="rounded-md border shadow-none overflow-hidden">
+      <CardStripe />
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
+          <SectionIcon icon={Calendar} color="amber" />
+          Leave Notice
+          <NewBadge id="leaveNotice" />
+        </CardTitle>
+        <p className="text-xs text-neutral-500 mt-0.5">
+          Ask for leave to be filed ahead of time.
+        </p>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {loading ? (
+          <Skeleton className="h-20 w-full" />
+        ) : (
+          <>
+            <div className="flex items-center justify-between p-4 rounded-xl border-2 border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900">
+              <div>
+                <p className="text-sm font-semibold">Leave notice rule</p>
+                <p className="text-xs text-neutral-500 mt-0.5">
+                  Employees must file leave at least <strong>{daysText}</strong> before it starts. Applies to every leave
+                  type and every role. Leaves already filed aren&apos;t affected.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-pressed={enabled}
+                aria-label="Leave notice rule"
+                onClick={() => setDraft((o) => ({ ...o, leaveNoticeEnabled: !enabled, leaveNoticeDays: o?.leaveNoticeDays ?? 14 }))}
+                className={`relative inline-flex h-6 w-11 flex-shrink-0 ml-4 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-orange-400 focus:ring-offset-2 ${
+                  enabled ? "bg-green-500" : "bg-neutral-300 dark:bg-neutral-600"
+                }`}
+              >
+                <span className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                  enabled ? "translate-x-6" : "translate-x-1"
+                }`} />
+              </button>
+            </div>
+
+            {enabled && (
+              <div className="space-y-1.5">
+                <Label htmlFor="leave-notice" className="text-sm font-semibold">Notice</Label>
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="leave-notice"
+                    type="number"
+                    min="1"
+                    max={shownUnit === "weeks" ? Math.floor(NOTICE_MAX_DAYS / 7) : NOTICE_MAX_DAYS}
+                    step="1"
+                    value={shownValue}
+                    onChange={(e) => {
+                      if (e.target.value === "") { setDays(null); return; }
+                      const n = Number(e.target.value);
+                      setDays(shownUnit === "weeks" ? Math.round(n * 7) : Math.round(n));
+                    }}
+                    className={`w-24 font-mono ${invalid ? "border-destructive" : ""}`}
+                  />
+                  <Select value={shownUnit} onValueChange={setUnit}>
+                    <SelectTrigger className="w-28"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="days">days</SelectItem>
+                      <SelectItem value="weeks" disabled={days != null && days % 7 !== 0}>weeks</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <span className="text-sm text-neutral-500">before the leave starts (calendar days)</span>
+                </div>
+                {invalid
+                  ? <p className="text-xs text-destructive">Enter 1 to {NOTICE_MAX_DAYS} days.</p>
+                  : <p className="text-xs text-neutral-400 italic">Counted from today in the company time zone. 14 days = 2 weeks.</p>}
+              </div>
+            )}
           </>
         )}
       </CardContent>
@@ -995,7 +1092,7 @@ function LeaveTypesCard({ API, token, policies, reload }) {
 
   return (
     <>
-      <Card className="border-[1.5px] shadow-md overflow-hidden">
+      <Card className="rounded-md border shadow-none overflow-hidden">
         <CardStripe />
         <CardHeader className="pb-2">
           <div className="flex items-center justify-between flex-wrap gap-3">
@@ -1614,7 +1711,7 @@ function LeaveCreditsAccordionCard({ token, API, matrix, leaveTypes, policies, l
         employeeName={drilldown.employeeName}
         leaveType={drilldown.leaveType}
       />
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <div className="flex items-center justify-between flex-wrap gap-3">
@@ -1815,7 +1912,7 @@ function LeaveCreditsAccordionCard({ token, API, matrix, leaveTypes, policies, l
 }
 
 // ── Main page ────────────────────────────────────────────────────────────────
-export default function LeaveSettings() {
+export default function LeaveSettings({ embedded = false } = {}) {
   const { token } = useAuthStore();
   const { role } = useAccountRole(); // BB-151: the store has no role
   const { confirmSave, confirmDialog } = useConfirmCompanySave(); // BB-151
@@ -1929,7 +2026,7 @@ export default function LeaveSettings() {
 
   // ── Render ───────────────────────────────────────────────────────────────
   return (
-    <div className="p-4 sm:p-6 space-y-5 max-w-6xl mx-auto">
+    <div className={embedded ? "space-y-5" : "p-4 sm:p-6 space-y-5 max-w-6xl mx-auto"}>
       <Toaster position="top-center" />
       {confirmDialog}
       <LeaveReportDialog
@@ -1942,8 +2039,9 @@ export default function LeaveSettings() {
         matrix={matrix}
       />
 
-      {/* Page header */}
-      <div className="flex items-start justify-between gap-4 flex-wrap">
+      {/* Page header (BB-131: inside Configurations the section header shows the title) */}
+      <div className={`flex items-start gap-4 flex-wrap ${embedded ? "justify-end" : "justify-between"}`}>
+        {!embedded && (
         <div>
           <h1 className="text-2xl font-extrabold tracking-tight flex items-center gap-3">
             <div className="w-9 h-9 bg-orange-100 rounded-full flex items-center justify-center">
@@ -1953,6 +2051,7 @@ export default function LeaveSettings() {
           </h1>
           <p className="text-sm text-neutral-500 mt-1">Manage leave types, leave credits, approval routing, and employee balances</p>
         </div>
+        )}
         <div className="flex items-center gap-2 flex-wrap">
           <Button variant="outline" onClick={refreshData} disabled={refreshing} className="border-orange-200 text-orange-600 hover:bg-orange-50">
             <RefreshCw className={`w-4 h-4 mr-2 ${refreshing ? "animate-spin" : ""}`} /> Refresh
@@ -1999,6 +2098,7 @@ export default function LeaveSettings() {
       </div>
       <LeaveApprovalCard loading={loadingSettings} draft={draft} setDraft={setDraft} />
       <LeaveConflictCard loading={loadingSettings} draft={draft} setDraft={setDraft} />
+      <LeaveNoticeCard loading={loadingSettings} draft={draft} setDraft={setDraft} />
       <div id="leave-types" className="scroll-mt-4">
         <LeaveTypesCard API={API} token={token} policies={policies} reload={loadData} />
       </div>

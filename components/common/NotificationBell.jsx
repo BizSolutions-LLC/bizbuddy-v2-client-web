@@ -28,6 +28,8 @@ const NOTIFICATION_CONFIG = {
   OVERTIME_REQUEST_SUBMITTED: { title: 'New Overtime Request',    emoji: '⏱️' },
   OVERTIME_REQUEST_APPROVED:  { title: 'Overtime Approved',       emoji: '✅' },
   OVERTIME_REQUEST_REJECTED:  { title: 'Overtime Rejected',       emoji: '❌' },
+  OVERTIME_REQUEST_SENT:      { title: 'OT Request Sent',         emoji: '📨' }, // BB-161 pre-approval
+  OVERTIME_REQUEST_CANCELLED: { title: 'OT Request Cancelled',    emoji: '🚫' }, // BB-161 pre-approval
 
   // ── Contest / Time Correction Requests ────────────────────────
   CONTEST_REQUEST_SUBMITTED: { title: 'New Time Contest',         emoji: '🔁' },

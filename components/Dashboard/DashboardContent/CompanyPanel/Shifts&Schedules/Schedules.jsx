@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useCallback } from "react";
 import { 
   Calendar, 
   Clock, 
@@ -40,7 +40,9 @@ import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Label } from "@/components/ui/label";
 import SchedulesCalendarView from "./SchedulesCalendarView";
-import SchedulesRosterView from "./SchedulesRosterView";
+import SchedulesRosterView, { Segmented } from "./SchedulesRosterView";
+import SchedulesPatientRosterView from "./SchedulesPatientRosterView"; // BB-159
+import { fetchPatientBillingEnabled } from "@/lib/patientsApi";
 import UploadWeeklySchedule from "./UploadWeeklySchedule";
 
 export default function ModernCompanySchedules() {
@@ -124,6 +126,26 @@ export default function ModernCompanySchedules() {
 
   const [viewMode, setViewMode] = useState("recurring"); // BB-135: "recurring" (rules table) | "calendar" | "roster" (sheet)
   const [rosterOtRule, setRosterOtRule] = useState(null); // BB-135: "OT rule · Daily 8h" badge on the Roster card
+  // BB-159: Roster → Employees | Patients (Patients only while Patient billing is on). The range,
+  // weeks, density and department are held here so switching keeps the same place.
+  const [patientBillingOn, setPatientBillingOn] = useState(false);
+  const [rosterSide, setRosterSide] = useState("employees"); // "employees" | "patients"
+  const [rosterRangeStart, setRosterRangeStart] = useState(null);
+  const [rosterWeeks, setRosterWeeks] = useState(1);
+  const [rosterDensity, setRosterDensity] = useState("comfortable");
+  const [rosterDepartmentId, setRosterDepartmentId] = useState("all");
+  const rosterShared = {
+    rangeStart: rosterRangeStart, setRangeStart: setRosterRangeStart,
+    weeks: rosterWeeks, setWeeks: setRosterWeeks,
+    density: rosterDensity, setDensity: setRosterDensity,
+    departmentId: rosterDepartmentId, setDepartmentId: setRosterDepartmentId,
+  };
+  const onPatientBillingOff = useCallback(() => { setPatientBillingOn(false); setRosterSide("employees"); }, []);
+
+  useEffect(() => {
+    if (!token) return;
+    fetchPatientBillingEnabled(API_URL, token).then(setPatientBillingOn).catch(() => setPatientBillingOn(false));
+  }, [token, API_URL]);
 
   const dayOptions = [
     { value: 1, label: "Mon", color: "bg-blue-500" },
@@ -831,24 +853,44 @@ export default function ModernCompanySchedules() {
         {viewMode === "roster" && (
           <Card>
             <CardHeader className="flex-row items-center justify-between space-y-0 gap-2">
-              <CardTitle className="flex items-center gap-2">
-                <LayoutList className="h-5 w-5 text-orange-500" />
-                Roster
-              </CardTitle>
-              {rosterOtRule && (
+              <div className="flex flex-wrap items-center gap-3">
+                <CardTitle className="flex items-center gap-2">
+                  <LayoutList className="h-5 w-5 text-orange-500" />
+                  Roster
+                </CardTitle>
+                {patientBillingOn && (
+                  <Segmented
+                    options={[{ id: "employees", label: "Employees" }, { id: "patients", label: "Patients" }]}
+                    value={rosterSide}
+                    onChange={setRosterSide}
+                  />
+                )}
+              </div>
+              {rosterSide === "employees" && rosterOtRule && (
                 <span className="rounded-full border border-orange-200 bg-orange-50 px-2.5 py-0.5 text-xs font-semibold text-orange-700 dark:border-orange-900 dark:bg-orange-950/40 dark:text-orange-300">
                   {rosterOtRule}
                 </span>
               )}
             </CardHeader>
             <CardContent>
-              <SchedulesRosterView
-                employees={employees}
-                departments={departments}
-                token={token}
-                API_URL={API_URL}
-                onOtRuleChange={setRosterOtRule}
-              />
+              {patientBillingOn && rosterSide === "patients" ? (
+                <SchedulesPatientRosterView
+                  departments={departments}
+                  token={token}
+                  API_URL={API_URL}
+                  shared={rosterShared}
+                  onBillingOff={onPatientBillingOff}
+                />
+              ) : (
+                <SchedulesRosterView
+                  employees={employees}
+                  departments={departments}
+                  token={token}
+                  API_URL={API_URL}
+                  onOtRuleChange={setRosterOtRule}
+                  shared={rosterShared}
+                />
+              )}
             </CardContent>
           </Card>
         )}

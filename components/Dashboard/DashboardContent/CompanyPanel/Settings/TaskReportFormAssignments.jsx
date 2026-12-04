@@ -34,7 +34,7 @@ const ASSIGN_ERROR_HINT = {
   FORM_ARCHIVED: "Restore the form first, then assign it.",
   TARGET_NOT_FOUND: "One of the picks no longer exists. Nothing was saved.",
   PATIENT_INACTIVE: "An inactive patient was picked. Nothing was saved.",
-  PATIENT_BILLING_OFF: "Patient billing is off. Turn it on in Configurations → Trial Features.",
+  PATIENT_BILLING_OFF: "Patient billing is off. Turn it on in Configurations → Features.",
 };
 
 export function targetText(a) {

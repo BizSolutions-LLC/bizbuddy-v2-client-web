@@ -10,7 +10,7 @@ import {
   Building2, Loader2, Save, Clock, User, CheckSquare, AlertCircle,
   Info, Trash2, Plus, Settings, Users, Calendar, TrendingUp,
   Edit3, Timer, RefreshCw, Globe, Coffee, ChevronDown, X,
-  Zap, Check, BookOpen, AlarmClock, ClipboardList, Smartphone, Route, Stethoscope,
+  Zap, Check, BookOpen, AlarmClock, ClipboardList, Smartphone, Route, Stethoscope, Car,
 } from "lucide-react";
 import { toast, Toaster } from "sonner";
 import useAuthStore from "@/store/useAuthStore";
@@ -29,6 +29,8 @@ import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Label } from "@/components/ui/label";
 import { useConfirmCompanySave } from "@/components/ui/confirm-company-save";
+import { NewBadge, SettingsSectionHeader } from "./settingsUi"; // BB-131
+import { sectionByTab } from "@/lib/settingsCatalog"; // BB-131
 import { TIMEZONES } from "@/lib/timezones";
 import { announceTaskReportSetting } from "@/lib/taskReportsApi";
 import { announcePatientBillingSetting } from "@/lib/patientsApi"; // BB-154
@@ -104,7 +106,7 @@ const GUIDE_SECTIONS = [
     ],
   },
   {
-    icon: Calendar, color: "orange", title: "Trial Features: Cutoff Page", badge: "Admin", badgeColor: "purple",
+    icon: Calendar, color: "orange", title: "Features: Cutoff Page", badge: "Admin", badgeColor: "purple",
     who: "Admin / Superadmin / Supervisor",
     desc: "Chooses how the Cutoff pages look for the whole company, admins included.",
     bullets: [
@@ -115,7 +117,7 @@ const GUIDE_SECTIONS = [
     ],
   },
   {
-    icon: ClipboardList, color: "orange", title: "Trial Features: Clock-out documentation", badge: "Admin", badgeColor: "purple",
+    icon: ClipboardList, color: "orange", title: "Features: Clock-out documentation", badge: "Admin", badgeColor: "purple",
     who: "Admin / Superadmin",
     desc: "How employees document their work after a shift. Off by default.",
     bullets: [
@@ -128,7 +130,7 @@ const GUIDE_SECTIONS = [
     ],
   },
   {
-    icon: Smartphone, color: "orange", title: "Trial Features: Record punch device", badge: "Admin", badgeColor: "purple",
+    icon: Smartphone, color: "orange", title: "Features: Record punch device", badge: "Admin", badgeColor: "purple",
     who: "Admin / Superadmin",
     desc: "Records which phone or browser each clock-in and clock-out came from. Off by default.",
     bullets: [
@@ -141,7 +143,7 @@ const GUIDE_SECTIONS = [
     ],
   },
   {
-    icon: Route, color: "orange", title: "Trial Features: Track location during shifts", badge: "Admin", badgeColor: "purple",
+    icon: Route, color: "orange", title: "Features: Track location during shifts", badge: "Admin", badgeColor: "purple",
     who: "Admin / Superadmin",
     desc: "The mobile app records each employee's location every few minutes, only while they're clocked in. Off by default.",
     bullets: [
@@ -153,7 +155,7 @@ const GUIDE_SECTIONS = [
     ],
   },
   {
-    icon: Stethoscope, color: "orange", title: "Trial Features: Patient billing", badge: "Admin", badgeColor: "purple",
+    icon: Stethoscope, color: "orange", title: "Features: Patient billing", badge: "Admin", badgeColor: "purple",
     who: "Admin / Superadmin",
     desc: "Bill hours per patient. Adds a Patients page and a patient on each shift template. Off by default.",
     bullets: [
@@ -184,14 +186,10 @@ const BADGE_COLOR = {
 
 // ── Shared sub-components ────────────────────────────────────────────────────
 
+// BB-131: flat, GitHub-style sections. Only "critical" cards keep a thin red rule.
 function CardStripe({ variant = "default" }) {
-  return (
-    <div className={`h-[3px] w-full ${
-      variant === "critical"
-        ? "bg-gradient-to-r from-orange-500 via-red-500 to-orange-500"
-        : "bg-orange-500"
-    }`} />
-  );
+  if (variant !== "critical") return null;
+  return <div className="h-[2px] w-full bg-red-500" />;
 }
 
 function SectionIcon({ icon: Icon, color = "orange" }) {
@@ -413,7 +411,7 @@ function CompanyTimezoneCard({ loading, draft, currentTime, onTimezoneChange }) 
   );
 
   return (
-    <Card className="border-[1.5px] border-orange-300 shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe variant="critical" />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -574,7 +572,7 @@ function TimezoneConfirmModal({ open, onOpenChange, pendingTz, currentTz, onConf
 // ── Time Defaults Card ───────────────────────────────────────────────────────
 function TimeDefaultsCard({ loading, draft, setDraft }) {
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -622,6 +620,7 @@ function OvertimeConfigCard({ loading, draft, setDraft }) {
   const basis  = draft?.otBasis ?? "daily";
   const active = OT_BASIS[basis];
   const val    = draft?.[active.field] ?? active.default;
+  const preApprovalOn   = draft?.otPreApprovalEnabled === true; // BB-161: true = pre-approval, false = post
 
   const cutoffSeedStr = draft?.cutoffSettings?.seedStartDate
     ? String(draft.cutoffSettings.seedStartDate).slice(0, 10)
@@ -637,7 +636,7 @@ function OvertimeConfigCard({ loading, draft, setDraft }) {
   })();
 
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -769,15 +768,47 @@ function OvertimeConfigCard({ loading, draft, setDraft }) {
               </div>
             )}
 
+            {/* BB-161 (reworked 2026-12-04): OT approval mode, saved with the Save bar like the basis.
+                Pre-approval = the employee requests OT during today's shift; the lead-days field is gone. */}
+            <div className="space-y-2">
+              <p className="text-sm font-semibold flex items-center gap-2">OT approval <NewBadge id="otPreApproval" /></p>
+              <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="OT approval">
+                {[
+                  { on: false, title: "After the punch (post-approval)", text: "Employees request OT after their punch; approved OT is paid." },
+                  { on: true, title: "Before working it (pre-approval)", text: "Employees request OT during their shift, before working it. Only approved OT is paid; days without an approved request are paid up to the schedule." },
+                ].map((o) => {
+                  const selected = preApprovalOn === o.on;
+                  return (
+                    <button
+                      key={String(o.on)}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      onClick={() => setDraft((prev) => ({ ...prev, otPreApprovalEnabled: o.on }))}
+                      className={`text-left rounded-md border p-3 transition-colors ${selected ? "border-orange-500 ring-1 ring-orange-500" : "hover:bg-muted/50"}`}
+                    >
+                      <span className="flex items-center gap-2 text-sm font-medium">
+                        <span className={`h-3.5 w-3.5 rounded-full border flex items-center justify-center ${selected ? "border-orange-500" : "border-neutral-400"}`}>
+                          {selected && <span className="h-1.5 w-1.5 rounded-full bg-orange-500" />}
+                        </span>
+                        {o.title}
+                      </span>
+                      <span className="block text-xs text-neutral-500 mt-1">{o.text}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* Info callout */}
             <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 flex gap-3 items-start">
               <Info className="w-4 h-4 text-blue-600 flex-shrink-0 mt-0.5" />
               <div>
                 <p className="text-[12px] font-bold text-blue-900 mb-1.5">How OT Requests Work</p>
                 <ul className="text-[11px] text-blue-700 space-y-0.5">
-                  <li>• Only <strong>employees</strong> can submit OT requests — from their own Punch Logs view</li>
+                  <li>• Only <strong>employees</strong> can submit OT requests — {preApprovalOn ? "during their shift, from the Punch page" : "from their own Punch Logs view"}</li>
                   <li>• Supervisors and Admins <strong>approve or reject</strong> requests — they do not submit them</li>
-                  <li>• Unapproved OT hours are <strong>not credited</strong> — session is capped at scheduled end</li>
+                  <li>• Unapproved OT hours are <strong>not credited</strong> — session is capped at scheduled end{preApprovalOn ? " (pre-approval: schedule + approved OT)" : ""}</li>
                   <li>• Each company uses exactly <strong>one basis model</strong> — daily, weekly, or per cutoff</li>
                 </ul>
               </div>
@@ -795,7 +826,7 @@ function DepartmentBreakPolicyCard({ departments, departmentBreakSettings, depar
   const unpaid = departments.length - paid;
 
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -1024,7 +1055,7 @@ function DepartmentCoffeeBreakPolicyCard({ departments, departmentCoffeeSettings
   const avgMins    = departments.length > 0 ? Math.round(totalMins / departments.length) : 0;
 
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -1307,7 +1338,7 @@ function DepartmentFixedHoursCard({ departments, departmentFixedHours, departmen
   const countsLoading = enabledIds.some((id) => !members[id]);
 
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -1508,7 +1539,7 @@ function AutoClockOutCard({ loading, draft, setDraft }) {
   };
 
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -1659,7 +1690,7 @@ function AutoBreakPolicyCard({ loading, draft, setDraft }) {
   const basis    = draft?.autoBreakBasis    ?? "department";
 
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -1775,7 +1806,7 @@ const CUTOFF_PAGE_VIEWS = [
 function CutoffPageViewCard({ loading, value, canEdit, saving, onChange }) {
   const current = value === "calendar" ? "calendar" : "list";
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -1863,7 +1894,7 @@ function TaskReportSettingCard({
   const [pendingMode, setPendingMode] = useState(null); // mode waiting for confirmation
   const pendingOpt = TASK_REPORT_MODE_OPTIONS.find((o) => o.id === pendingMode);
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -1944,7 +1975,7 @@ function TaskReportSettingCard({
                     />
                     {canEdit && (
                       <Button asChild variant="outline" size="sm">
-                        <Link href="/dashboard/company/clock-out-forms"><ClipboardList /> Manage forms and assignments</Link>
+                        <Link href="/dashboard/company/configurations/clock-out-forms"><ClipboardList /> Manage forms and assignments</Link>
                       </Button>
                     )}
                   </>
@@ -2028,14 +2059,56 @@ const PUNCH_DEVICE_NOTICE =
   "When you clock in or out, BizBuddy records the device you used, its network address and the time our server received the punch. This confirms that your punches are genuine and protects both you and the company.";
 
 // BB-154: Patient billing (trial) — a Patients page and a patient on each shift template
+// ── Driver/Aide punch types (BB-162) ─────────────────────────────────────────
+// Off (default): every new punch is Regular (Training still allowed). On: employees can
+// pick Driver/Aide AM or PM at clock-in/out. Past Driver/Aide punches keep their type.
+function DriverAideCard({ loading, enabled, canEdit, saving, onChange }) {
+  return (
+    <Card className="rounded-md border shadow-none overflow-hidden">
+      <CardStripe />
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
+          <SectionIcon icon={Car} color="orange" />
+          Driver/Aide punch types
+          <NewBadge id="driverAide" />
+        </CardTitle>
+        <p className="text-xs text-neutral-500 mt-0.5">
+          Lets employees pick Driver/Aide AM or PM at clock-in. Off: every punch is Regular.
+        </p>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {loading ? (
+          <Skeleton className="h-10 w-full" />
+        ) : (
+          <>
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <p className="text-sm font-semibold text-neutral-700 dark:text-neutral-300">{enabled ? "On" : "Off"}</p>
+                <p className="text-xs text-neutral-500">
+                  {enabled
+                    ? "Punches can be Regular, Driver/Aide AM, Driver/Aide PM, Driver/Aide (full day) or Training."
+                    : "Every new punch is Regular (Training still allowed). Past Driver/Aide punches keep their type."}
+                </p>
+              </div>
+              <Toggle on={Boolean(enabled)} loading={saving} disabled={!canEdit} onChange={(v) => onChange(v)} />
+            </div>
+            {!canEdit && <p className="text-xs text-neutral-500">Only admins can change this setting.</p>}
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function PatientBillingCard({ loading, enabled, canEdit, saving, onChange }) {
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
           <SectionIcon icon={Stethoscope} color="orange" />
           Patient billing (trial)
+          <NewBadge id="patientBilling" />
         </CardTitle>
         <p className="text-xs text-neutral-500 mt-0.5">
           Bill hours per patient. Adds a Patients page and a patient on each shift template.
@@ -2075,7 +2148,7 @@ function PunchDeviceProofCard({ loading, enabled, canEdit, saving, onChange }) {
     else onChange(false);
   };
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -2140,23 +2213,16 @@ function PunchDeviceProofCard({ loading, enabled, canEdit, saving, onChange }) {
 }
 
 // ── Track location during shifts (BB-128 part 2, trial) ──────────────────────
-// Company switch + interval for GPS breadcrumbs. The mobile app records the location every
-// N minutes while clocked in; routes show on Employee Map → Routes and are kept 90 days.
-// Each field saves on its own. Turning it on asks first: employees should be told.
+// Company switch for GPS breadcrumbs. The mobile app records the location every minute while
+// clocked in (BB-163: fixed for every company, no longer a setting); routes show on
+// Employee Map → Routes and are kept 90 days. Turning it on asks first: employees should be told.
 const BREADCRUMB_NOTICE =
-  "When location tracking is on, the BizBuddy mobile app records your location every few minutes, only while you are clocked in. It stops when you clock out. Your supervisor and company administrators can see the route, and so can you. An administrator can also ask for your current location while you are clocked in. Locations are deleted after 90 days.";
-const BREADCRUMB_INTERVALS = [1, 2, 3, 5, 10, 15, 20, 30, 45, 60];
+  "When location tracking is on, the BizBuddy mobile app records your location every minute, only while you are clocked in. It stops when you clock out. Your supervisor and company administrators can see the route, and so can you. An administrator can also ask for your current location while you are clocked in. Locations are deleted after 90 days.";
 
-function BreadcrumbsSettingCard({
-  loading, enabled, intervalMinutes, canEdit, saving, savingInterval, onChange, onIntervalChange,
-}) {
+function BreadcrumbsSettingCard({ loading, enabled, canEdit, saving, onChange }) {
   const [confirmOn, setConfirmOn] = useState(false);
-  const minutes = Number(intervalMinutes) || 5;
-  const options = BREADCRUMB_INTERVALS.includes(minutes)
-    ? BREADCRUMB_INTERVALS
-    : [...BREADCRUMB_INTERVALS, minutes].sort((a, b) => a - b);
   return (
-    <Card className="border-[1.5px] shadow-md overflow-hidden">
+    <Card className="rounded-md border shadow-none overflow-hidden">
       <CardStripe />
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2.5 text-[15px] font-extrabold">
@@ -2164,8 +2230,8 @@ function BreadcrumbsSettingCard({
           Track location during shifts (trial)
         </CardTitle>
         <p className="text-xs text-neutral-500 mt-0.5">
-          The mobile app records each employee&apos;s location every {minutes} minute{minutes === 1 ? "" : "s"}, only
-          while they&apos;re clocked in. Routes are kept for 90 days.
+          Records the location of clocked-in employees every minute, from clock-in to clock-out. Routes are kept
+          for 90 days.
         </p>
       </CardHeader>
       <CardContent className="space-y-3">
@@ -2188,22 +2254,6 @@ function BreadcrumbsSettingCard({
                 disabled={!canEdit}
                 onChange={(next) => (next ? setConfirmOn(true) : onChange(false))}
               />
-            </div>
-            <div className="flex items-center gap-3">
-              <Label className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">Record every</Label>
-              <Select
-                value={String(minutes)}
-                onValueChange={(v) => onIntervalChange(Number(v))}
-                disabled={!canEdit || savingInterval}
-              >
-                <SelectTrigger className="h-8 w-36"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  {options.map((m) => (
-                    <SelectItem key={m} value={String(m)}>{m} minute{m === 1 ? "" : "s"}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              {savingInterval && <Loader2 className="w-3.5 h-3.5 animate-spin text-neutral-500" />}
             </div>
             {!canEdit && <p className="text-xs text-neutral-500">Only admins can change this setting.</p>}
           </>
@@ -2324,7 +2374,9 @@ function AnswerWindowSetting({ hours, canEdit, saving, onSave }) {
 }
 
 // ── Main component ───────────────────────────────────────────────────────────
-export default function ModernCompanyConfigurations() {
+// BB-131: `tab` = the section shown inside Configurations' left menu (SettingsShell). Without it the
+// page works as before (own header + tab bar), which nothing links to any more.
+export default function ModernCompanyConfigurations({ tab: sectionTab = null } = {}) {
   // The store has no `role` and the sign-in token carries none either, so the role is
   // loaded from GET /api/account/profile (data.user.role), as the sidebar does.
   const { token } = useAuthStore();
@@ -2355,7 +2407,8 @@ export default function ModernCompanyConfigurations() {
   const [pendingTimezone,         setPendingTimezone]         = useState(null);
   const [currentTime,             setCurrentTime]             = useState("");
   const [guideOpen,               setGuideOpen]               = useState(false);
-  const [activeTab,               setActiveTab]               = useState("time-settings");
+  const [activeTab,               setActiveTab]               = useState(sectionTab || "time-settings");
+  useEffect(() => { if (sectionTab) setActiveTab(sectionTab); }, [sectionTab]); // BB-131
   const [savingCutoffPageView,    setSavingCutoffPageView]    = useState(false); // BB-121
   // BB-121: supervisors may save this one field during development (server allows a body of only { cutoffPageView }).
   const canEditCutoffPageView = ["admin", "superadmin", "supervisor"].includes((role || "").toLowerCase());
@@ -2365,11 +2418,11 @@ export default function ModernCompanyConfigurations() {
   const [savingFormWindow,        setSavingFormWindow]        = useState(false); // BB-129 phase 2
   const [savingPunchDeviceProof,  setSavingPunchDeviceProof]  = useState(false); // BB-134
   const [savingPatientBilling, setSavingPatientBilling] = useState(false); // BB-154
+  const [savingDriverAide,     setSavingDriverAide]     = useState(false); // BB-162
   const [savingBreadcrumbs,       setSavingBreadcrumbs]       = useState(false); // BB-128 part 2
   // BB-151: every company-wide save asks "Save changes?" first (department toggles excepted, not recorded)
   const { confirmSave, confirmDialog } = useConfirmCompanySave();
   const withConfirm = (fn) => (...args) => confirmSave(() => fn(...args));
-  const [savingBreadcrumbInterval, setSavingBreadcrumbInterval] = useState(false); // BB-128 part 2
   const [savingFaceCapture,       setSavingFaceCapture]       = useState(null);  // BB-141: field being saved, or null
 
   // ── Live clock ───────────────────────────────────────────────────────────
@@ -2558,8 +2611,10 @@ export default function ModernCompanyConfigurations() {
         taskReportMode: _taskReportMode, taskReportFormWindowHours: _taskReportFormWindowHours,
         punchDeviceProofEnabled: _punchDeviceProofEnabled, // BB-134: saves on its own (savePunchDeviceProof)
         patientBillingEnabled: _patientBillingEnabled,     // BB-154: saves on its own (savePatientBilling)
+        driverAideEnabled: _driverAideEnabled,             // BB-162: saves on its own (saveDriverAide)
         breadcrumbsEnabled: _breadcrumbsEnabled,            // BB-128 part 2: saveBreadcrumbsEnabled
-        breadcrumbIntervalMinutes: _breadcrumbIntervalMinutes, // BB-128 part 2: saveBreadcrumbInterval
+        breadcrumbIntervalMinutes: _breadcrumbIntervalMinutes, // BB-163: fixed at 1 minute, never sent
+        otPreApprovalLeadDays: _otPreApprovalLeadDays,         // BB-161 rework: no longer used, never sent
         taskReportFaceCapture: _taskReportFaceCapture,         // BB-141: saveFaceCapture
         taskReportFaceCaptureClockIn: _taskReportFaceCaptureClockIn, // BB-141: saveFaceCapture
         ...rest
@@ -2712,26 +2767,6 @@ export default function ModernCompanyConfigurations() {
     setSavingBreadcrumbs(false);
   };
 
-  // ── API: PATCH /api/company-settings { breadcrumbIntervalMinutes } (BB-128 part 2) ──
-  // Whole minutes 1–60 (server returns 400 otherwise). Sends only this field.
-  const saveBreadcrumbInterval = async (minutes) => {
-    setSavingBreadcrumbInterval(true);
-    try {
-      const r = await fetch(`${API}/api/company-settings`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ breadcrumbIntervalMinutes: minutes }),
-      });
-      const j = await r.json().catch(() => ({}));
-      if (r.ok) {
-        const saved = j.data?.breadcrumbIntervalMinutes ?? minutes;
-        setDraft((p) => ({ ...p, breadcrumbIntervalMinutes: saved }));
-        toast.success(`Location recorded every ${saved} minute${saved === 1 ? "" : "s"}`);
-      } else toast.error(j.error || j.message || "Failed to save the tracking interval");
-    } catch { toast.error("Network error saving the tracking interval"); }
-    setSavingBreadcrumbInterval(false);
-  };
-
   const savePunchDeviceProof = async (value) => {
     setSavingPunchDeviceProof(true);
     try {
@@ -2768,6 +2803,25 @@ export default function ModernCompanyConfigurations() {
       } else toast.error(j.error || j.message || "Failed to save the patient billing setting");
     } catch { toast.error("Network error saving the patient billing setting"); }
     setSavingPatientBilling(false);
+  };
+
+  // ── API: PATCH /api/company-settings { driverAideEnabled } (BB-162) ──
+  const saveDriverAide = async (value) => {
+    setSavingDriverAide(true);
+    try {
+      const r = await fetch(`${API}/api/company-settings`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ driverAideEnabled: value }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok) {
+        const saved = Boolean(j.data?.driverAideEnabled ?? value);
+        setDraft((p) => ({ ...p, driverAideEnabled: saved }));
+        toast.success(`Driver/Aide punch types turned ${saved ? "on" : "off"}`);
+      } else toast.error(j.error || j.message || "Failed to save the Driver/Aide setting");
+    } catch { toast.error("Network error saving the Driver/Aide setting"); }
+    setSavingDriverAide(false);
   };
 
   const handleTimezoneChange = (val) => { setPendingTimezone(val); setShowTimezoneModal(true); };
@@ -2812,16 +2866,35 @@ export default function ModernCompanyConfigurations() {
   const searchParams = useSearchParams();
   const tabParam = TAB_ALIASES[searchParams.get("tab")] || searchParams.get("tab");
   useEffect(() => {
+    if (sectionTab) return; // BB-131: the route decides
     if (tabParam && TABS.some((t) => t.id === tabParam)) setActiveTab(tabParam);
   }, [tabParam, isDayCare]); // eslint-disable-line react-hooks/exhaustive-deps
+  const embedded = Boolean(sectionTab);
+  const sectionInfo = embedded ? sectionByTab(sectionTab) : null;
 
   // ── Render ───────────────────────────────────────────────────────────────
   return (
-    <div className="p-4 sm:p-6 space-y-5 max-w-6xl mx-auto">
+    <div className={embedded ? "space-y-5" : "p-4 sm:p-6 space-y-5 max-w-6xl mx-auto"}>
       <Toaster position="top-center" />
       {confirmDialog}
 
+      {/* BB-131: inside Configurations — GitHub-style section header, no tab bar */}
+      {embedded && (
+        <SettingsSectionHeader
+          sectionId={sectionInfo?.id}
+          actions={
+            <>
+              <QuickGuideTrigger open={guideOpen} onClick={() => setGuideOpen((v) => !v)} />
+              <Button variant="outline" size="sm" onClick={refreshData} disabled={refreshing}>
+                <RefreshCw className={`w-4 h-4 mr-2 ${refreshing ? "animate-spin" : ""}`} /> Refresh
+              </Button>
+            </>
+          }
+        />
+      )}
+
       {/* Page header */}
+      {!embedded && (
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <h1 className="text-2xl font-extrabold tracking-tight flex items-center gap-3">
@@ -2839,11 +2912,13 @@ export default function ModernCompanyConfigurations() {
           </Button>
         </div>
       </div>
+      )}
 
       {/* Quick Guide panel — spans full width below header */}
       <QuickGuidePanel open={guideOpen} onClose={() => setGuideOpen(false)} isDayCare={isDayCare} />
 
-      {/* Tab navigation — horizontally scrollable on narrow viewports */}
+      {/* Tab navigation — horizontally scrollable on narrow viewports (not inside Configurations' menu) */}
+      {!embedded && (
       <div className="border-b border-neutral-200 dark:border-neutral-800 -mx-4 sm:-mx-6 px-4 sm:px-6 overflow-x-auto">
         <nav className="flex gap-1 min-w-max">
           {TABS.map((tab) => (
@@ -2861,6 +2936,7 @@ export default function ModernCompanyConfigurations() {
           ))}
         </nav>
       </div>
+      )}
 
       {/* Timezone confirm modal — shared across tabs, only ever opened from the Time Settings tab */}
       <TimezoneConfirmModal
@@ -2979,15 +3055,20 @@ export default function ModernCompanyConfigurations() {
             saving={savingPatientBilling}
             onChange={(v) => confirmSave(() => savePatientBilling(v))}
           />
+          {/* BB-162: saves on its own. BB-131: moved here from Time Settings (it's a feature switch) */}
+          <DriverAideCard
+            loading={loadingSettings}
+            enabled={draft?.driverAideEnabled}
+            canEdit={canEditTaskReport}
+            saving={savingDriverAide}
+            onChange={(v) => confirmSave(() => saveDriverAide(v))}
+          />
           <BreadcrumbsSettingCard
             loading={loadingSettings}
             enabled={draft?.breadcrumbsEnabled}
-            intervalMinutes={draft?.breadcrumbIntervalMinutes}
             canEdit={canEditTaskReport}
             saving={savingBreadcrumbs}
-            savingInterval={savingBreadcrumbInterval}
             onChange={(v) => (v ? saveBreadcrumbsEnabled(v) : confirmSave(() => saveBreadcrumbsEnabled(v)))}
-            onIntervalChange={withConfirm(saveBreadcrumbInterval)}
           />
         </div>
       )}

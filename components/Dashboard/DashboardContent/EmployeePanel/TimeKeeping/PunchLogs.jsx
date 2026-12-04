@@ -307,6 +307,8 @@ export default function PunchLogs() {
   // Request Punch shift-type picker uses the API-driven signal (not the env-var list above)
   // per BB-065 follow-up: don't hardcode a company-id list for Driver/Aide gating.
   const [isDayCareCompany, setIsDayCareCompany] = useState(false);
+  // BB-161: pre-approval mode → OT is requested during today's shift (Punch page), not after the punch
+  const [otPreApprovalOn, setOtPreApprovalOn] = useState(false);
 
   const [logs,       setLogs]       = useState([]);
   const [smartLogs,  setSmartLogs]  = useState([]);
@@ -641,7 +643,10 @@ export default function PunchLogs() {
       .then((r) => r.json())
       .then((j) => {
         const data = j?.data || {};
-        setIsDayCareCompany(data.isBNC === false || data.companyType === "DAYCARE");
+        // BB-162: the company setting decides (off by default, on for PadPro). Before, every
+        // non-B&C company saw the Driver/Aide picker here.
+        setIsDayCareCompany(data.driverAideEnabled === true);
+        setOtPreApprovalOn(data.otPreApprovalEnabled === true);
         setTaskReportEnabled(Boolean(data.taskReportEnabled)); // BB-129
         setTaskReportMode(data.taskReportMode === "forms" ? "forms" : "freeform"); // BB-129 phase 2
       })
@@ -1691,7 +1696,7 @@ export default function PunchLogs() {
                                           <TooltipContent>Contest time</TooltipContent>
                                         </Tooltip>
                                       )}
-                                      {log.otStatus === "No Approval" && (
+                                      {log.otStatus === "No Approval" && !otPreApprovalOn && (
                                         <Tooltip>
                                           <TooltipTrigger asChild>
                                             <Button
@@ -1828,6 +1833,7 @@ export default function PunchLogs() {
                                       log={rowLog}
                                       isDayCare={isDayCare}
                                       companyTimezone={companyTimezone}
+                                      otPreApprovalOn={otPreApprovalOn}
                                       setOtForLog={setOtForLog}
                                       setOtSelectedLogId={setOtSelectedLogId}
                                       setOtApprover={setOtApprover}
@@ -1938,7 +1944,12 @@ export default function PunchLogs() {
                 fetchLogs(queryParams);
                 fetchThresholdStatus();
               } else {
-                if (result.message?.includes("already exists")) { toast.error("Already submitted an OT request for this log"); setOtDialogOpen(false); }
+                if (result.code === "OT_PREAPPROVAL_REQUIRED") {
+                  // BB-161: the rule was turned on after the page loaded
+                  toast.error("This company asks for OT ahead of time. Request it from the Overtime page before the day.");
+                  setOtPreApprovalOn(true); setOtDialogOpen(false);
+                }
+                else if (result.message?.includes("already exists")) { toast.error("Already submitted an OT request for this log"); setOtDialogOpen(false); }
                 else toast.error(result.message || "Failed to submit OT request");
               }
             } catch { toast.error("Failed to submit OT request. Please try again."); }
@@ -2489,6 +2500,7 @@ function LogDetailBody({
   log,
   isDayCare,
   companyTimezone,
+  otPreApprovalOn = false, // BB-161
   setOtForLog,
   setOtSelectedLogId,
   setOtApprover,
@@ -2620,7 +2632,12 @@ function LogDetailBody({
             ) : log.otStatus && log.otStatus !== "—" ? (
               <DetailRow label="OT Status"><span className="text-xs">{log.otStatus}</span></DetailRow>
             ) : null}
-            {log.otStatus === "No Approval" && (
+            {log.otStatus === "No Approval" && otPreApprovalOn && (
+              <p className="text-[11px] text-muted-foreground mt-1">
+                Your company approves OT before it's worked: request it on the Punch page during your shift.
+              </p>
+            )}
+            {log.otStatus === "No Approval" && !otPreApprovalOn && (
               <Button
                 size="sm"
                 variant="outline"

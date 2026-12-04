@@ -27,7 +27,7 @@ const settingsDocsContent = [
   {
     id: "configurations",
     groupId: "account",
-    routeId: "company/configurations",
+    routeId: "company/configurations/time", // BB-131: sections live under Configurations
     title: "Configurations",
     summary: "Company-wide time-keeping, overtime, break and fixed-hours rules.",
     topics: [
@@ -86,7 +86,7 @@ const settingsDocsContent = [
   {
     id: "leave-settings",
     groupId: "account",
-    routeId: "company/leave-settings",
+    routeId: "company/configurations/leave",
     title: "Leave Settings",
     summary: "Leave types, leave credits, approval routing and employee balances.",
     topics: [
@@ -134,7 +134,7 @@ const settingsDocsContent = [
   {
     id: "notifications",
     groupId: "account",
-    routeId: "company/notifications",
+    routeId: "company/configurations/notifications",
     title: "Notifications",
     summary: "Attendance alerts for employees and daily reports for management.",
     topics: [
@@ -157,7 +157,7 @@ const settingsDocsContent = [
   {
     id: "subscription",
     groupId: "account",
-    routeId: "company/subscription",
+    routeId: "company/configurations/subscription",
     title: "Subscription",
     summary: "Your BizBuddy plan, user capacity and upgrade options.",
     topics: [
@@ -171,7 +171,7 @@ const settingsDocsContent = [
   {
     id: "company-deletion",
     groupId: "account",
-    routeId: "company/deletion",
+    routeId: "company/configurations/deletion",
     title: "Deletion",
     summary: "Permanently delete your company account.",
     topics: [

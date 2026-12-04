@@ -114,6 +114,15 @@ export default function TaskReportFormAnswerDialog({ open, onOpenChange, timeLog
 
   useEffect(() => { if (open) load(); }, [open, load]);
 
+  // BB-158: signature image links last 5 minutes. When one fails to load, fetch fresh links only
+  // (answers and unsaved edits stay as they are). Links are kept in state, never stored.
+  const refreshSignatures = useCallback(async () => {
+    try {
+      const d = await getMyPunchForm(apiUrl, token, timeLogId);
+      setData((cur) => (cur ? { ...cur, signatures: d?.signatures || {} } : cur));
+    } catch { /* the image shows "couldn't be loaded" */ }
+  }, [apiUrl, token, timeLogId]);
+
   const tz = data?.timeZone;
   const response = data?.response || null;
   const status = response?.status || null;
@@ -163,6 +172,8 @@ export default function TaskReportFormAnswerDialog({ open, onOpenChange, timeLog
       savedRef.current = snap(v);
       setConfirmSubmit(false);
       toast.success(res.message || (submit ? "Questionnaire submitted." : "Draft saved."));
+      // BB-158: show the signature just saved (the save reply has no image links)
+      if (questions.some((q) => q.type === "signature")) refreshSignatures();
       onSaved?.(timeLogId, saved);
     } catch (e) {
       setFormError(e.message);
@@ -261,6 +272,12 @@ export default function TaskReportFormAnswerDialog({ open, onOpenChange, timeLog
                       onChange={(v) => setValue(q.id, v)}
                       disabled={!canEdit || busy}
                       error={errors[q.id]}
+                      signature={q.type === "signature" ? {
+                        patient: data.patient,
+                        url: data.signatures?.[q.id]?.url,
+                        timeZone: tz,
+                        onExpired: refreshSignatures,
+                      } : undefined}
                     />
                   </div>
                 ))}

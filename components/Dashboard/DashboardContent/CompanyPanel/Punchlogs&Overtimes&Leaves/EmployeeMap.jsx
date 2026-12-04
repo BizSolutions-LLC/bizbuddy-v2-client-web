@@ -16,7 +16,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
-import { BatteryLow, BatteryMedium, BatteryFull, Crosshair, RefreshCw, Search, X, Play, Pause, RotateCcw } from "lucide-react";
+import { BatteryLow, BatteryMedium, BatteryFull, Crosshair, RefreshCw, Search, X, Play, Pause, RotateCcw, FileSpreadsheet } from "lucide-react";
 import { toast, Toaster } from "sonner";
 import useAuthStore from "@/store/useAuthStore";
 import { Button } from "@/components/ui/button";
@@ -30,7 +30,10 @@ import {
   fmtTrackDistance, fmtClock, fmtAgo, fmtBattery, suspiciousLines,
   LIVE_STATUS, liveStatus, hereSeconds, fmtStay,
   buildPlayback, playbackAt, realPosAt,
+  coverageClass, fmtMinutes, fmtRange, gapSummary, isStationary, // BB-163
 } from "./employeeMapRoutes";
+
+import MileageReportExport from "./MileageReportExport"; // BB-163 part 2
 
 const EmployeeMapCanvas = dynamic(() => import("./EmployeeMapCanvas"), {
   ssr: false,
@@ -211,6 +214,9 @@ export default function EmployeeMap() {
   const [tab, setTab] = useState("punches");
   const [role, setRole] = useState(null);
   const isAdmin = ["admin", "superadmin"].includes((role || "").toLowerCase());
+  // BB-163 part 2: mileage report for supervisors and admins (employees get 403 from the server)
+  const canMileage = ["admin", "superadmin", "supervisor"].includes((role || "").toLowerCase());
+  const [mileageOpen, setMileageOpen] = useState(false);
 
   // Filters (shared by the tabs; each tab uses the ones it takes)
   const [rangeMode, setRangeMode] = useState(false);
@@ -366,7 +372,7 @@ export default function EmployeeMap() {
   const routesNotice = !routes
     ? null
     : crumbs?.enabled === false && !tracks.length
-      ? "Location tracking is off. An admin can turn it on in Configurations → Trial Features."
+      ? "Location tracking is off. An admin can turn it on in Configurations → Features."
       : crumbs && crumbs.available === false
         ? crumbs.reason || "Pick one day or one employee to see routes."
         : !tracks.length
@@ -375,6 +381,13 @@ export default function EmployeeMap() {
   const fmtSpan = (t) => {
     const day = singleDay ? "" : `${new Date(t.startedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: tz || "UTC" })}, `;
     return `${day}${fmtClock(t.startedAt, tz)} – ${t.endedAt ? fmtClock(t.endedAt, tz) : "still clocked in"}`;
+  };
+  // BB-163 follow-up: compact span for the Routes card header ("12:05–1:32 AM", "1:33 PM – now").
+  // An open gap means the punch is still clocked in, even when the server sent endedAt (= last point).
+  const fmtCardSpan = (t) => {
+    const day = singleDay ? "" : `${new Date(t.startedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: tz || "UTC" })}, `;
+    const live = !t.endedAt || t.gaps?.some((g) => g.open);
+    return `${day}${live ? `${fmtClock(t.startedAt, tz)} – now` : fmtRange(t.startedAt, t.endedAt, tz)}`;
   };
 
   // ── BB-153: replay routes (Routes tab) ──
@@ -632,10 +645,30 @@ export default function EmployeeMap() {
             {tz && <> Times are in the company time zone ({tz}).</>}
           </p>
         </div>
-        <Button variant="outline" size="sm" className="rounded-brand font-semibold" onClick={refresh} disabled={loading}>
-          <RefreshCw className={loading ? "animate-spin" : ""} /> Refresh
-        </Button>
+        <div className="flex items-center gap-2 flex-wrap">
+          {canMileage && (
+            <Button variant="outline" size="sm" className="rounded-brand font-semibold" onClick={() => setMileageOpen(true)}>
+              <FileSpreadsheet /> Mileage report
+            </Button>
+          )}
+          <Button variant="outline" size="sm" className="rounded-brand font-semibold" onClick={refresh} disabled={loading}>
+            <RefreshCw className={loading ? "animate-spin" : ""} /> Refresh
+          </Button>
+        </div>
       </div>
+      {canMileage && (
+        <MileageReportExport
+          open={mileageOpen}
+          onOpenChange={setMileageOpen}
+          API={API}
+          token={token}
+          tz={tz}
+          departments={departments}
+          roster={roster}
+          departmentId={departmentId !== ALL ? departmentId : null}
+          userId={userId !== ALL ? userId : null}
+        />
+      )}
 
       {/* Tabs + filters */}
       <div className="space-y-4">
@@ -872,6 +905,7 @@ export default function EmployeeMap() {
                 <LegendDot className="h-2.5 w-2.5 rounded-full bg-foreground">End</LegendDot>
                 <LegendDot className="h-2.5 w-2.5 rounded-full bg-muted-foreground/30">Low accuracy</LegendDot>
                 <LegendDot className="h-2.5 w-2.5 rounded-full bg-red-500">Fake GPS</LegendDot>
+                <LegendDot className="w-4 border-t-2 border-dashed border-muted-foreground">No updates (straight line)</LegendDot>
                 <LegendDot className="w-4 border-t-2 border-dashed border-red-600">Suspicious movement</LegendDot>
               </>
             )}
@@ -921,14 +955,44 @@ export default function EmployeeMap() {
                           aria-pressed={userId === t.employeeId}
                           className={rowClass(userId === t.employeeId)}
                         >
-                          <p className="text-sm font-semibold truncate flex items-center gap-2">
-                            <InitialsBadge initials={t.initials} color={t.color} />
-                            {t.employeeName}
-                          </p>
-                          <p className="text-xs text-muted-foreground truncate mt-1">{fmtSpan(t)}</p>
-                          <p className="text-xs text-muted-foreground">
-                            {fmtTrackDistance(t.distanceMeters, unit)} · {t.pointCount} point{t.pointCount === 1 ? "" : "s"}
-                            {t.gaps?.length > 0 && <> · {t.gaps.length} gap{t.gaps.length === 1 ? "" : "s"}</>}
+                          {/* BB-163 follow-up: name left, time right */}
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-sm font-semibold truncate flex items-center gap-2 min-w-0">
+                              <InitialsBadge initials={t.initials} color={t.color} />
+                              <span className="truncate">{t.employeeName}</span>
+                            </p>
+                            <span className="text-xs text-muted-foreground whitespace-nowrap shrink-0">{fmtCardSpan(t)}</span>
+                          </div>
+                          <p className="text-xs text-muted-foreground mt-1">
+                            {/* distance means nothing with fewer than two points */}
+                            {t.pointCount >= 2 && <>{fmtTrackDistance(t.distanceMeters, unit)} · </>}
+                            {/* BB-163: "12% recorded · 57 min no updates" (points in the hover); old wording until the server sends expectedPoints */}
+                            {t.expectedPoints != null ? (
+                              <>
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <span className={`underline decoration-dotted underline-offset-2 ${coverageClass(t.coverage)}`}>
+                                      {Math.round((t.coverage ?? 0) * 100)}% recorded
+                                    </span>
+                                  </TooltipTrigger>
+                                  <TooltipContent className="text-xs">
+                                    {t.pointCount} of {t.expectedPoints} expected points (one a minute while clocked in)
+                                  </TooltipContent>
+                                </Tooltip>
+                                {t.gapMinutes > 0 && <> · {fmtMinutes(t.gapMinutes)} no updates</>}
+                                {/* BB-163: stops aren't missing data; neutral, not counted in coverage */}
+                                {t.stationaryMinutes > 0 && <> · {fmtMinutes(t.stationaryMinutes)} in one place</>}
+                              </>
+                            ) : (
+                              <>
+                                {t.pointCount} point{t.pointCount === 1 ? "" : "s"}
+                                {/* gap count: missing-data gaps only (stops excluded) */}
+                                {(() => {
+                                  const n = (t.gaps || []).filter((g) => !isStationary(g)).length;
+                                  return n > 0 ? <> · {n} gap{n === 1 ? "" : "s"}</> : null;
+                                })()}
+                              </>
+                            )}
                             {t.mockedPoints > 0 && <span className="text-red-600"> · ⚠ {t.mockedPoints} fake GPS</span>}
                           </p>
                           {t.lowAccuracyPoints > 0 && (
@@ -951,11 +1015,45 @@ export default function EmployeeMap() {
                               </TooltipContent>
                             </Tooltip>
                           )}
-                          {t.gaps?.map((g, i) => (
-                            <p key={i} className="text-xs text-muted-foreground">
-                              No location {fmtClock(g.from, tz)}–{fmtClock(g.to, tz)} ({g.minutes} min)
-                            </p>
-                          ))}
+                          {/* BB-163 follow-up: long gaps as rows, short ones folded, the reason once;
+                              stops (stayed in one place) listed apart, neutral */}
+                          {t.gaps?.length > 0 && (() => {
+                            const gs = gapSummary(t.gaps, unit, tz);
+                            if (!gs.missingCount && !gs.stays.length) return null;
+                            return (
+                              <div className="mt-2 text-xs text-muted-foreground">
+                                {gs.missingCount > 0 && <p className="font-semibold text-foreground/80">No updates</p>}
+                                {gs.rows.map((r, i) => (
+                                  <div key={i} className="mt-0.5">
+                                    <div className="flex justify-between gap-3">
+                                      <span>{r.label}</span>
+                                      <span className="tabular-nums whitespace-nowrap">{r.minutes}</span>
+                                    </div>
+                                    {(r.moved || r.cause) && (
+                                      <p className="pl-2">{[r.moved, r.cause].filter(Boolean).join(" · ")}</p>
+                                    )}
+                                  </div>
+                                ))}
+                                {gs.shortCount > 0 && (
+                                  <p className="mt-0.5">
+                                    {gs.rows.length ? "+" : ""}{gs.shortCount} short gap{gs.shortCount === 1 ? "" : "s"} ({gs.shortMinutes})
+                                  </p>
+                                )}
+                                {gs.sharedCause && <p className="mt-1">{gs.sharedCause}</p>}
+                                {gs.stays.length > 0 && (
+                                  <>
+                                    <p className={gs.missingCount > 0 ? "mt-2" : ""}>Stayed in one place</p>
+                                    {gs.stays.map((r, i) => (
+                                      <div key={i} className="mt-0.5 flex justify-between gap-3">
+                                        <span>{r.label}</span>
+                                        <span className="tabular-nums whitespace-nowrap">{r.minutes}</span>
+                                      </div>
+                                    ))}
+                                  </>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </button>
                       </li>
                     ))}

@@ -7,14 +7,19 @@
 export const ROUTE_START_CLASS = "fill-white stroke-neutral-900";
 export const ROUTE_END_CLASS = "fill-neutral-900 stroke-neutral-900";
 
-// Split a track's points (time order) into solid runs, gap segments (drawn solid since 2026-11-26) and
-// dashed red jump segments.
-// - Gap: no point for 3× the interval or more (phone off, no signal, permission removed).
+// Split a track's points (time order) into solid runs, gap segments (dashed in the route colour since
+// BB-163; solid 2026-11-26 → BB-163) and dashed red jump segments.
+// - Gap: no point for 3× the interval or more (3 min at the fixed 1-minute interval, BB-163).
 // - Jump (BB-128 2b): the server marks a point `jumpedHere` when it was reached by an
 //   impossible move (> 120 mph over > 1 km). The segment INTO that point is a jump, never
 //   part of the normal route line. A jump wins over a gap for the same segment.
-export function splitTrack(points, intervalMinutes = 5) {
+// BB-163: a gap the server calls `stationary` (both sides under 150 m apart) is a stop, not lost data,
+// so its leg stays in the solid route. Matched by the time of the point after the gap (gaps[].to).
+export function splitTrack(points, intervalMinutes = 1, serverGaps = []) {
   const gapMs = 3 * intervalMinutes * 60 * 1000;
+  const stationaryEnds = new Set(
+    (serverGaps || []).filter((g) => g.cause === "stationary" && g.to).map((g) => Date.parse(g.to))
+  );
   const solid = [];
   const gaps = [];
   const jumps = [];
@@ -28,7 +33,7 @@ export function splitTrack(points, intervalMinutes = 5) {
         if (run.length > 1) solid.push(run);
         jumps.push(seg);
         run = [];
-      } else if (Date.parse(pt.at) - Date.parse(prev.at) >= gapMs) {
+      } else if (Date.parse(pt.at) - Date.parse(prev.at) >= gapMs && !stationaryEnds.has(Date.parse(pt.at))) {
         if (run.length > 1) solid.push(run);
         gaps.push(seg);
         run = [];
@@ -165,6 +170,82 @@ export function fmtTrackDistance(meters, unit) {
 export function fmtClock(iso, tz) {
   if (!iso) return "—";
   return new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: tz || "UTC" });
+}
+
+// ── Gaps in a route (BB-163) ─────────────────────────────────────────────────
+// The server lists each stretch with no points (3+ min at the 1-minute interval) on tracks[].gaps:
+// { from, to, minutes, movedMeters, cause, edge: "start" | "end" | null, open }.
+export const GAP_CAUSE_TEXT = {
+  stationary: "Stayed in one place", // not a problem: shown neutral, kept out of "No updates"
+  app_closed: "App wasn't sending in the background",
+  background_paused: "Phone paused background location",
+  low_battery: "Low battery",
+  // unknown → no reason shown
+};
+const MOVED_MIN_METERS = 50; // below this it's GPS noise, not movement
+
+// "79 min" / "2 h 5 min"
+export function fmtMinutes(minutes) {
+  const m = Math.round(Number(minutes) || 0);
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  return m % 60 ? `${h} h ${m % 60} min` : `${h} h`;
+}
+
+// Compact time range: "12:05–12:39 AM" when both share AM/PM, else "11:50 PM–12:10 AM"
+export function fmtRange(fromIso, toIso, tz) {
+  const a = fmtClock(fromIso, tz);
+  const b = fmtClock(toIso, tz);
+  const [ta, pa] = a.split(" ");
+  const [, pb] = b.split(" ");
+  return pa && pa === pb ? `${ta}–${b}` : `${a}–${b}`;
+}
+
+// Routes card gap list (BB-163 follow-up): missing-data gaps of LONG_GAP_MINUTES or more get a row (an
+// open gap always does); shorter ones fold into one "+N short gaps" line. The reason shows once when every
+// missing-data gap has the same one, otherwise on each listed row. Stationary gaps (stayed in one place)
+// are kept apart in `stays`: neutral rows, 10+ min only, never counted as missing data.
+export const LONG_GAP_MINUTES = 10;
+export const isStationary = (g) => g?.cause === "stationary";
+export function gapSummary(gaps, unit, tz) {
+  const all = gaps || [];
+  const list = all.filter((g) => !isStationary(g));
+  const causes = new Set(list.map((g) => GAP_CAUSE_TEXT[g.cause]).filter(Boolean));
+  const sharedCause = causes.size === 1 ? [...causes][0] : null;
+  const label = (g) => {
+    if (g.open) return `Since ${fmtClock(g.from, tz)}`;
+    if (g.edge === "start") return `Clock-in–${fmtClock(g.to, tz)}`;
+    if (g.edge === "end") return `${fmtClock(g.from, tz)}–clock-out`;
+    return fmtRange(g.from, g.to, tz);
+  };
+  const rows = [];
+  let shortCount = 0;
+  let shortMinutes = 0;
+  list.forEach((g) => {
+    if (!g.open && (Number(g.minutes) || 0) < LONG_GAP_MINUTES) {
+      shortCount += 1;
+      shortMinutes += Number(g.minutes) || 0;
+      return;
+    }
+    rows.push({
+      label: label(g),
+      minutes: fmtMinutes(g.minutes),
+      moved: g.movedMeters != null && g.movedMeters >= MOVED_MIN_METERS ? `moved ${fmtTrackDistance(g.movedMeters, unit)}` : null,
+      cause: sharedCause ? null : GAP_CAUSE_TEXT[g.cause] || null,
+    });
+  });
+  const stays = all
+    .filter((g) => isStationary(g) && (Number(g.minutes) || 0) >= LONG_GAP_MINUTES)
+    .map((g) => ({ label: label(g), minutes: fmtMinutes(g.minutes) }));
+  return { rows, shortCount, shortMinutes: fmtMinutes(shortMinutes), sharedCause, stays, missingCount: list.length };
+}
+
+// Coverage colour on the percentage text only (UI restraint): under 50% amber, under 20% red
+export function coverageClass(coverage) {
+  if (coverage == null) return "";
+  if (coverage < 0.2) return "text-red-600 dark:text-red-400";
+  if (coverage < 0.5) return "text-amber-600 dark:text-amber-400";
+  return "";
 }
 
 // ── Live tab ─────────────────────────────────────────────────────────────────

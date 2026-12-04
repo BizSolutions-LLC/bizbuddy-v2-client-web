@@ -245,6 +245,7 @@ export const FOOTER_COMPANY = [
   { label: "Sign in", href: "/sign-in" },
   { label: "Privacy Policy", href: "/privacy-policy" },
   { label: "Terms of Service", href: "/terms" },
+  { label: "Biometric Data Policy", href: "/biometric-policy" },
 ];
 
 export const SOCIALS = [

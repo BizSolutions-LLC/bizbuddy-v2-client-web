@@ -1,15 +1,13 @@
 // app/dashboard/company/(Settings)/configurations/page.jsx
-
-import CompanyConfigurations from "@/components/Dashboard/DashboardContent/CompanyPanel/Settings/CompanyConfigurations";
-import DashboardSkeleton from "@/app/dashboard/DashboardSkeleton";
-import { Suspense } from "react";
+// BB-131: Configurations opens on its first section. Old ?tab= links (setup guide, bookmarks)
+// go to the matching section.
+import { redirect } from "next/navigation";
+import { TAB_TO_SECTION } from "@/lib/settingsCatalog";
 
 export const dynamic = "force-dynamic";
 
-export default function ConfigurationsPage() {
-  return (
-    <Suspense fallback={<DashboardSkeleton />}>
-      <CompanyConfigurations />
-    </Suspense>
-  );
+export default async function ConfigurationsPage({ searchParams }) {
+  const sp = await searchParams;
+  const tab = Array.isArray(sp?.tab) ? sp.tab[0] : sp?.tab;
+  redirect(`/dashboard/company/configurations/${TAB_TO_SECTION[tab] || "time"}`);
 }

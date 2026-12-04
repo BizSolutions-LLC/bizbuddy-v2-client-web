@@ -111,7 +111,8 @@ function whoLabel(ev) {
 const whoKey = (ev) => (ev.bySupport ? `support:${ev.by?.name || "B. Buddy"}` : ev.by?.id || "deleted");
 const initials = (name) => (name || "?").replace(/\(.*?\)/g, "").trim().split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase();
 
-export default function SettingsHistory() {
+// BB-131: embedded = inside Configurations (no outer padding, no big title)
+export default function SettingsHistory({ embedded = false } = {}) {
   const { token } = useAuthStore();
   const { isAdmin, loading: roleLoading } = useAccountRole();
 
@@ -292,12 +293,13 @@ export default function SettingsHistory() {
     }`;
 
   return (
-    <div className="p-4 sm:p-6 max-w-6xl mx-auto">
+    <div className={embedded ? "" : "p-4 sm:p-6 max-w-6xl mx-auto"}>
       <Toaster position="top-center" />
       <div className="border border-neutral-200 dark:border-neutral-800 rounded-brand overflow-hidden bg-white dark:bg-neutral-900">
 
         {/* ── Header ── */}
         <div className="bg-white text-neutral-900 dark:bg-neutral-950 dark:text-white px-5 sm:px-6 py-5 flex items-start justify-between gap-4 flex-wrap">
+          {!embedded ? (
           <div className="min-w-0">
             <p className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.14em] text-orange-600 dark:text-orange-400">
               <span className="w-5 h-0.5 bg-accent-brand" /> Audit log
@@ -307,6 +309,7 @@ export default function SettingsHistory() {
               Every saved change to company settings: who made it, when, and what it was before and after.
             </p>
           </div>
+          ) : <div />}
           <div className="flex items-center gap-3">
             {timeZone && <span className="text-xs text-neutral-500 dark:text-neutral-400">Times in <strong className="text-neutral-800 dark:text-neutral-200 font-semibold">{timeZone}</strong></span>}
             <button

@@ -82,7 +82,7 @@ export const CompanyPanelItems = [
     children: [
       { id: "company/departments", label: "Departments" },
       { id: "company/employees", label: "Employees" },
-      // BB-154: only while Configurations → Trial Features → Patient billing is on (supervisors: view only)
+      // BB-154: only while Configurations → Features → Patient billing is on (supervisors: view only)
       { id: "company/patients", label: "Patients", requires: "patientBilling" },
       { id: "company/employee-deletion", label: "Employee Account Deletion", notifyKey: "deletion" },
     ],
@@ -98,7 +98,7 @@ export const CompanyPanelItems = [
       { id: "company/leave-requests", label: "Employees Leave Requests", notifyKey: "leave" },
       { id: "company/overtime-requests", label: "Employees Overtime Requests", notifyKey: "overtime" },
       { id: "company/cutoff-periods", label: "Employee Cutoff", notifyKey: "cutoff" },
-      // BB-129: only while Configurations → Trial Features → Clock-out documentation is on
+      // BB-129: only while Configurations → Features → Clock-out documentation is on
       { id: "company/employee-report", label: "Employee Report", requires: "taskReport" },
     ],
   },
@@ -133,14 +133,10 @@ export const CompanyPanelItems = [
     label: "Settings",
     children: [
       { id: "company/profile", label: "Profile" },
-      { id: "company/configurations", label: "Configurations" },
-      // BB-129 phase 1: admin-only (this group is hidden from supervisors); only while clock-out documentation is on
-      { id: "company/clock-out-forms", label: "Clock-out Forms", requires: "taskReport" },
-      { id: "company/leave-settings", label: "Leave Settings" },
-      { id: "company/notifications", label: "Notifications" },
-      { id: "company/settings-history", label: "History" }, // BB-151: who changed which setting (admins only)
-      { id: "company/subscription", label: "Subscription", notifyKey: "subscription", variant: "dot" },
-      { id: "company/deletion", label: "Deletion" },
+      // BB-131: every other setting (Leave, Clock-out Forms, Notifications, History, Subscription,
+      // Deletion) is a section of Configurations' own left menu (SettingsShell). The subscription
+      // dot moved here with Subscription.
+      { id: "company/configurations", label: "Configurations", notifyKey: "subscription", variant: "dot" },
     ],
   },
 ];
@@ -170,11 +166,14 @@ const FREE_ALLOWED = new Set([
   "company/punch-logs",
   "company/contest-requests",
   "company/employee-report", // BB-129 trial: same plan access as Employees Punch logs
-  "company/clock-out-forms", // BB-129 phase 1 trial: same as Employee Report
+  // BB-131: Configurations opens on Free so Subscription, Delete company and Clock-out forms stay
+  // reachable; its other sections are locked inside (SettingsShell + settingsCatalog `free`).
+  "company/configurations",
+  "company/configurations/clock-out-forms", // BB-129 phase 1 trial: same as Employee Report
+  "company/configurations/subscription",
+  "company/configurations/deletion",
   "company/patients",        // BB-154 trial: open on Free (Carlo, 2026-12-01)
-  "company/deletion",
   "company/profile",
-  "company/subscription",
 ]);
 
 export function lockChildByPlan(child, plan) {
@@ -399,7 +398,8 @@ function CollapsibleNavItem({ item, currentPath, onNavigate, expanded, onToggle,
           >
             {item.children.map((c, i) => {
               const route  = `/dashboard/${c.id}`;
-              const active = c.id === "employee/disbursement"
+              // BB-131: Configurations stays highlighted on its section pages
+              const active = c.id === "employee/disbursement" || c.id === "company/configurations"
                 ? currentPath === route || currentPath.startsWith(`${route}/`)
                 : currentPath === route;
 

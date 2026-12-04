@@ -31,8 +31,9 @@ import {
   listForms, duplicateForm, archiveForm, restoreForm, deleteForm, FORM_LIMITS,
 } from "@/lib/taskReportFormsApi";
 import TaskReportFormAssignments from "./TaskReportFormAssignments";
+import { SettingsSectionHeader } from "./settingsUi"; // BB-131
 
-export const FORMS_BASE = "/dashboard/company/clock-out-forms";
+export const FORMS_BASE = "/dashboard/company/configurations/clock-out-forms"; // BB-131: inside Configurations
 const ADMIN_ROLES = ["admin", "superadmin"];
 
 // The store has no role, so it's read from GET /api/account/profile (as Configurations does).
@@ -73,7 +74,8 @@ const STATUS_FILTERS = [
   { id: "all", label: "All" },
 ];
 
-export default function TaskReportForms() {
+// BB-131: embedded = shown inside Configurations (section header instead of the page title)
+export default function TaskReportForms({ embedded = false } = {}) {
   const { token } = useAuthStore();
   const API = process.env.NEXT_PUBLIC_API_URL;
   const router = useRouter();
@@ -170,7 +172,21 @@ export default function TaskReportForms() {
     if (ok) closeDelete();
   };
 
-  const header = (
+  const headerActions = (
+    <div className="flex gap-2">
+      {pageTab === "forms" && (
+        <Button variant="outline" onClick={() => load(status)} disabled={loading || !allowed}>
+          <RefreshCw className={loading ? "animate-spin" : ""} /> Refresh
+        </Button>
+      )}
+      <Button asChild className="bg-orange-500 hover:bg-orange-600 text-white">
+        <Link href={`${FORMS_BASE}/new`}><Plus /> New form</Link>
+      </Button>
+    </div>
+  );
+  const header = embedded ? (
+    <SettingsSectionHeader sectionId="clock-out-forms" actions={headerActions} />
+  ) : (
     <div className="flex items-start justify-between gap-4 flex-wrap">
       <div>
         <h1 className="text-lg sm:text-2xl font-bold tracking-tight flex items-center gap-2">
@@ -178,7 +194,7 @@ export default function TaskReportForms() {
           Clock-out Forms
         </h1>
         <p className="text-sm text-muted-foreground mt-1 max-w-2xl">
-          Questionnaires employees answer after a shift, while Configurations → Trial Features → Clock-out
+          Questionnaires employees answer after a shift, while Configurations → Features → Clock-out
           documentation is set to Custom forms. Assign each form to a shift, employee, department or everyone.
         </p>
       </div>
@@ -205,7 +221,7 @@ export default function TaskReportForms() {
   }
 
   return (
-    <div className="p-4 sm:p-6 space-y-5 max-w-7xl mx-auto">
+    <div className={embedded ? "space-y-5" : "p-4 sm:p-6 space-y-5 max-w-7xl mx-auto"}>
       <Toaster position="top-center" />
       {header}
 

@@ -35,6 +35,8 @@ import { toast } from "sonner";
 import useAuthStore from "@/store/useAuthStore";
 import { fromZonedTime } from "date-fns-tz";
 import { useCutoffFacePhotos } from "./cutoffFacePhotos"; // BB-141
+import OtDecisionDialog from "@/components/common/OtDecisionDialog"; // BB-161
+import { fmtOtHours } from "@/lib/otRequestsApi"; // BB-161
 
 // BB-146 — record `detail` strings are rendered as HTML (dangerouslySetInnerHTML in CutoffReview.jsx).
 // Any text typed by users (e.g. leave type names) must go through escapeHtml before it's put in them,
@@ -262,6 +264,29 @@ function collectBulkApprovable(emp, requiredAction) {
  * (already loaded here for unsynced punches). /approvals sends only scheduledHours for regular punches,
  * so the Calendar page reads Staff shift times (e.g. 8:00 – 1:30) from here. customStart/EndTime wins.
  */
+/**
+ * BB-121: the leave request behind a leave day — /approvals already sends the whole Leave record
+ * (no extra call). Shown in the Calendar's leave card; the approver's name isn't sent (id only).
+ */
+function leaveInfoOf(leaveRow) {
+  const l = leaveRow?.leave || {};
+  const num = (v) => (v == null ? null : Number(v));
+  return {
+    id:                l.id || null,
+    type:              l.leaveType || null,
+    startDate:         l.startDate ? String(l.startDate).slice(0, 10) : null,
+    endDate:           l.endDate ? String(l.endDate).slice(0, 10) : null,
+    status:            l.status || null,
+    reason:            l.leaveReason || null,
+    approverComments:  l.approverComments || l.secondaryApproverComments || null,
+    isPaid:            l.isPaid !== false,
+    paidHours:         num(l.actualPaidHours),
+    unpaidHours:       num(l.actualUnpaidHours),
+    requestedStart:    l.requestedStartTime || null,
+    requestedEnd:      l.requestedEndTime || null,
+  };
+}
+
 function buildShiftMap(rawLogs) {
   const map = {};
   (rawLogs || []).forEach((t) => {
@@ -269,7 +294,8 @@ function buildShiftMap(rawLogs) {
     const us = list.find((x) => x?.shift?.shiftName?.toLowerCase().includes("regular")) || list.find((x) => x?.shift?.startTime) || null;
     const start = us?.customStartTime || us?.shift?.startTime;
     const end   = us?.customEndTime   || us?.shift?.endTime;
-    if (t.id && start && end) map[t.id] = { start, end };
+    // BB-121: the shift's own zone (e.g. Manila shifts in an LA company) + overnight flag, when the server sends them
+    if (t.id && start && end) map[t.id] = { start, end, tz: us?.shift?.timeZone || null, crossesMidnight: !!us?.shift?.crossesMidnight };
   });
   return map;
 }
@@ -323,12 +349,17 @@ export function useCutoffReview(cutoffId) {
   const [dailyOtThresholdHours,  setDailyOtThresholdHours]  = useState(8);
   const [cutoffOtThresholdHours, setCutoffOtThresholdHours] = useState(null);
   const [fixedHoursRows,         setFixedHoursRows]         = useState([]); // BB-089: GET /approvals `fixedHours`
+  // BB-161: OT approval mode ({ enabled, mode: "pre"|"post" }) + the period's pending/approved OT requests
+  const [otPreApproval,          setOtPreApproval]          = useState(null);
+  const [otRequests,             setOtRequests]             = useState([]);
+  const [otDecision,             setOtDecision]             = useState(null); // { request, action }
   // BB-051: read-only — once on, an auto-resolved conflict never surfaces here as a
   // pending hasLeaveConflict row (it comes back already approved/cancelled), so this
   // is purely informational, not a gate on the Honor Punch/Honor Leave buttons below.
   const [leaveConflictAutoRevert, setLeaveConflictAutoRevert] = useState(false);
   const [gracePeriodMinutes,      setGracePeriodMinutes]      = useState(null); // BB-121: Calendar legend
   const [earlyClockInGraceMinutes, setEarlyClockInGraceMinutes] = useState(null); // BB-121: Calendar "Early Regular?"
+  const [earlyClockOutGraceMinutes, setEarlyClockOutGraceMinutes] = useState(null); // BB-121: Raw preview (early clock-out within N min = shift end)
   const [shiftByTimeLog, setShiftByTimeLog] = useState({}); // BB-121: Calendar Staff shift times (from /api/timelogs)
 
   // ── Local action state (optimistic UI) ──
@@ -427,8 +458,11 @@ export function useCutoffReview(cutoffId) {
       setLeaveConflictAutoRevert(settingsData.data?.leaveConflictAutoRevert === true);
       setGracePeriodMinutes(settingsData.data?.gracePeriodMinutes ?? null);
       setEarlyClockInGraceMinutes(settingsData.data?.earlyClockInGraceMinutes ?? null);
+      setEarlyClockOutGraceMinutes(settingsData.data?.earlyClockOutGraceMinutes ?? null);
       setOtBasis(approvalsData.otBasis || null);
       setOTBlocks(approvalsData.otBlocks || []);
+      setOtPreApproval(approvalsData.otPreApproval || null); // BB-161
+      setOtRequests(approvalsData.otRequests || []);
       setFixedHoursRows(approvalsData.fixedHours || []);
       setDailyOtThresholdHours(approvalsData.dailyOtThresholdHours ?? 8);
       setCutoffOtThresholdHours(approvalsData.cutoffOtThresholdHours ?? null);
@@ -467,6 +501,7 @@ export function useCutoffReview(cutoffId) {
             id:        userId,
             name:      `${user.profile?.firstName || ""} ${user.profile?.lastName || user.username || ""}`.trim(),
             email:     user.email,
+            employeeCode: user.employeeId || null, // BB-121: search by employee ID (needs employeeId in /approvals)
             initials,
             color:     COLORS[colorIdx++ % COLORS.length],
             records:   [],
@@ -478,7 +513,7 @@ export function useCutoffReview(cutoffId) {
         }
 
         const emp     = empMap[userId];
-        const details = buildDetails(approval, tz, isBNCLocal);
+        const details = buildDetails(approval, tz, isBNCLocal, approvalsData.otBasis);
         emp.records.push(details);
         if (details.hasOT) emp.hasOT = true;
         if (!["conflict", "unscheduled"].includes(details.type)) {
@@ -506,6 +541,7 @@ export function useCutoffReview(cutoffId) {
             id:        userId,
             name:      `${user.profile?.firstName || ""} ${user.profile?.lastName || user.username || ""}`.trim(),
             email:     user.email,
+            employeeCode: user.employeeId || null, // BB-121: search by employee ID (needs employeeId in /approvals)
             initials,
             color:     COLORS[colorIdx++ % COLORS.length],
             records:   [],
@@ -536,6 +572,7 @@ export function useCutoffReview(cutoffId) {
           hours:        leaveScheduledHours,
           payableHours: leavePayableHours,
           payStatus:    leavePayStatus,
+          leaveInfo: leaveInfoOf(leaveRow),
           scheduledHours: 0,
           scheduleInfo: null,
           hasOT:        false,
@@ -556,6 +593,7 @@ export function useCutoffReview(cutoffId) {
           id:       userId,
           name:     `${user?.profile?.firstName || ""} ${user?.profile?.lastName || user?.username || ""}`.trim(),
           email:    user?.email || "",
+          employeeCode: user?.employeeId || null,
           initials,
           color:    COLORS[colorIdx++ % COLORS.length],
           records:  [],
@@ -625,6 +663,8 @@ export function useCutoffReview(cutoffId) {
       if (!res.ok) return;
       const data = await res.json();
       setOTBlocks(data.otBlocks || []);
+      setOtPreApproval(data.otPreApproval || null); // BB-161
+      setOtRequests(data.otRequests || []);
       setDailyOtThresholdHours(data.dailyOtThresholdHours ?? 8);
       setCutoffOtThresholdHours(data.cutoffOtThresholdHours ?? null);
     } catch {
@@ -665,6 +705,8 @@ export function useCutoffReview(cutoffId) {
       if (rawLogsRes.ok) setShiftByTimeLog(buildShiftMap(rawLogsData.data));
 
       setOTBlocks(approvalsData.otBlocks || []);
+      setOtPreApproval(approvalsData.otPreApproval || null); // BB-161
+      setOtRequests(approvalsData.otRequests || []);
       setFixedHoursRows(approvalsData.fixedHours || []);
       setDailyOtThresholdHours(approvalsData.dailyOtThresholdHours ?? 8);
       setCutoffOtThresholdHours(approvalsData.cutoffOtThresholdHours ?? null);
@@ -693,7 +735,7 @@ export function useCutoffReview(cutoffId) {
           };
         }
         const emp     = empMap[userId];
-        const details = buildDetails(approval, companyTimezone, isBNC);
+        const details = buildDetails(approval, companyTimezone, isBNC, approvalsData.otBasis);
         emp.records.push(details);
         if (details.hasOT) emp.hasOT = true;
         if (!["conflict", "unscheduled"].includes(details.type)) {
@@ -741,6 +783,7 @@ export function useCutoffReview(cutoffId) {
           hours:          leaveScheduledHours,
           payableHours:   leavePayableHours,
           payStatus:      leavePayStatus,
+          leaveInfo: leaveInfoOf(leaveRow),
           scheduledHours: 0,
           scheduleInfo:   null,
           hasOT:          false,
@@ -761,6 +804,7 @@ export function useCutoffReview(cutoffId) {
           id:       userId,
           name:     `${user?.profile?.firstName || ""} ${user?.profile?.lastName || user?.username || ""}`.trim(),
           email:    user?.email || "",
+          employeeCode: user?.employeeId || null,
           initials,
           color:    COLORS[colorIdx++ % COLORS.length],
           records:  [],
@@ -842,7 +886,7 @@ export function useCutoffReview(cutoffId) {
   // ─────────────────────────────────────────────────────────────────────
   // BUILD RECORD DETAILS FROM API APPROVAL OBJECT
   // ─────────────────────────────────────────────────────────────────────
-  function buildDetails(approval, tz, isBNC) {
+  function buildDetails(approval, tz, isBNC, otBasis) {
     const tl       = approval.timeLog || {};
     const schedule = approval.schedule;
     const calc     = approval.calculatedData || {};
@@ -910,8 +954,10 @@ export function useCutoffReview(cutoffId) {
       lines.push("Computed server-side from (scheduled end − actual clock-out).");
       tags.push({ cls: "flag", label: `Left ${calc.earlyMinutes}min early`, tooltip: lines.join(" ") });
     }
-    // OT tag — DayCare only (BNC rawOtMinutes is always null by server design)
-    if (!isBNC && hasOT) tags.push({ cls: "ot", label: `+${calc.overtimeHours}h OT` });
+    // OT tag — DayCare only (BNC rawOtMinutes is always null by server design).
+    // Daily companies (e.g. BizSolutions) get their OT from the daily OT block row instead,
+    // so the punch tag is hidden there to avoid two different OT numbers on one day.
+    if (!isBNC && hasOT && otBasis !== "daily") tags.push({ cls: "ot", label: `+${calc.overtimeHours}h OT` });
     if (calc.willSnapIn)  tags.push({ cls: "snap", label: "Clock-in will snap" });
     if (calc.willSnapOut) tags.push({ cls: "snap", label: "Clock-out will snap" });
     if (SHOW_AUTO_CLOCKOUT_TAG && tl.autoClockOut && !tl.isApproved)  tags.push({ cls: "auto", label: "Auto clock-out triggered" });
@@ -964,8 +1010,19 @@ export function useCutoffReview(cutoffId) {
     return {
       id:              approval.id,
       timeLogId:       tl.id,
+      // BB-161: who and which company day, to find the day's OT request (pre-approval rule)
+      userId:          approval.userId || tl.userId || tl.user?.id || null,
+      dateKey:         tl.timeIn ? new Date(tl.timeIn).toLocaleDateString("en-CA", { timeZone: tz }) : null,
+      pastShiftEnd:    Boolean(calc.willSnapOut) || Number(calc.overtimeHours) > 0,
       segmentType:     approval.segmentType ?? null,
       availableShifts: approval.availableShifts || [],
+      // BB-121: the server sends availableShifts for every company now (punch date in each shift's own zone).
+      // shiftsKnown = it was sent, so an empty list really means "no shift that day" (Scheduled is refused).
+      shiftsKnown:     Array.isArray(approval.availableShifts),
+      // How a decided day was approved ("schedule" | "raw" | "edit") and against which shift (multi-shift pick).
+      // Older approvals have neither — the page then shows just "Approved".
+      approvalMode:    approval.approvalMode || null,
+      approvedShift:   approval.approvedShift || null,
       // BB-104: only B&C regular punches use the shift picker (DayCare and B&C segments don't)
       noShiftToPick:   isBNC && approval.segmentType == null && !(approval.availableShifts || []).length,
       // BB-104: regular punch with no schedule that day — Approve Raw asks first.
@@ -994,6 +1051,15 @@ export function useCutoffReview(cutoffId) {
       segmentEndIso:     approval.segmentEnd   || null,
       // BB-121: the punch's lunch ({ start, end, auto, deductible }) — Calendar deducts it like the server (BB-092)
       lunchBreak:        tl.lunchBreak || null,
+      // BB-121 (server 2026-11-27): unpaid lunch the server takes off on approval — same rule as the punch
+      // summary (dept paid / auto deductible / punched / company minimum). Calendar previews use it as-is.
+      lunchDeductionMinutes: tl.lunchDeductionMinutes != null ? Number(tl.lunchDeductionMinutes) : null,
+      // Stored hours once approved (shown after approval instead of a preview)
+      actualHours:       approval.actualHours != null ? Number(approval.actualHours) : null,
+      // Paid times stored by the approval (Raw keeps the real punch; Schedule / Edit store the fitted times).
+      // Use these for "what was paid" — never the punch's own timeIn/Out, which Raw and Driver/Aide approvals don't change.
+      approvedClockIn:   approval.approvedClockIn  || null,
+      approvedClockOut:  approval.approvedClockOut || null,
       // BB-121: server's clock-in lateness vs the company grace period (Calendar colours the time)
       lateMinutes:       Number(calc.lateMinutes) || 0,
       lateStatus:        calc.lateStatus || null, // "within_grace" | "beyond_grace" | null (on time / early)
@@ -1328,7 +1394,7 @@ export function useCutoffReview(cutoffId) {
   }, [mergedEmployees]);
 
   const doApprove = useCallback(async (recId, options = {}) => {
-    const { withOT = false, approvalMode, shiftId, editedClockIn, editedClockOut, notes } = options;
+    const { withOT = false, approvalMode, shiftId, editedClockIn, editedClockOut, notes, reason } = options;
     setLocalStatus((s) => ({ ...s, [recId]: "approved" }));
     setApprovingIds((s) => { const n = new Set(s); n.add(recId); return n; });
     if (approvalMode === "schedule" && shiftId) {
@@ -1350,6 +1416,7 @@ export function useCutoffReview(cutoffId) {
       // withOT is DayCare-only; harmlessly ignored by server for BNC
       if (withOT) payload.withOT = true;
       if (notes)  payload.notes  = notes;
+      if (reason) payload.reason = reason; // BB-121: Edit reason (required by the server, 5–500 chars)
 
       const res = await fetch(
         `${process.env.NEXT_PUBLIC_API_URL}/api/cutoff-periods/${cutoffId}/approvals/${rec.id}`,
@@ -1362,7 +1429,13 @@ export function useCutoffReview(cutoffId) {
       if (!res.ok) {
         // BB-149: show the server's reason as-is (e.g. open training punch refused)
         let message = "";
-        try { message = (await res.json())?.message || ""; } catch { /* non-JSON body */ }
+        try {
+          const j = await res.json();
+          // BB-161: the day has a pending OT request; it must be decided first
+          message = j?.code === "OT_REQUEST_PENDING"
+            ? "This day has a pending OT request. Approve or reject it first, then approve the punch."
+            : j?.message || "";
+        } catch { /* non-JSON body */ }
         throw new Error(message);
       }
       // BB-105: no "Approved" toast — the row's status change is confirmation enough.
@@ -1380,17 +1453,18 @@ export function useCutoffReview(cutoffId) {
   }, [token, cutoffId, findRecord, refreshApprovals]);
 
   const handleApproveSchedule = useCallback((rec) => {
-    // DayCare (any punch type) — no shift picker needed; schedule is already known server-side.
-    // BNC segments also bypass the picker; their segment window is authoritative.
-    // Sends { action: "approve", approvalMode: "schedule" } with no shiftId in both cases.
-    if (!isBNC || rec.segmentType !== null) {
+    // Segments: the window is authoritative, no picker.
+    // DayCare regular: the server now sends availableShifts (BB-121) — one shift = no picker,
+    // several = picker required (SHIFT_REQUIRED), none = Scheduled refused (NO_SHIFT_FOR_DAY).
+    const shifts = rec.availableShifts || [];
+    if (rec.segmentType !== null || (!isBNC && (!rec.shiftsKnown || shifts.length === 1))) {
       doApprove(rec.id, { approvalMode: "schedule" });
       return;
     }
-    // BNC regular punches — shift picker required (admin selects which shift to snap to)
-    const shifts = rec.availableShifts || [];
     if (shifts.length === 0) {
-      toast.warning("No shift assigned for this date — use Approve Raw Time instead.");
+      toast.warning(isBNC
+        ? "No shift assigned for this date — use Approve Raw Time instead."
+        : "No shift found for this day. Add the shift first, then approve. Raw, Edit and Exclude still work.");
       return;
     }
     // Collect shiftIds already used by sibling records on the same date so the
@@ -1415,7 +1489,7 @@ export function useCutoffReview(cutoffId) {
       }
     }
 
-    setShiftPickerModal({ recId: rec.id, shifts, usedShiftIds, timeIn: rec.timeIn, timeOut: rec.timeOut });
+    setShiftPickerModal({ recId: rec.id, shifts, usedShiftIds, timeIn: rec.timeIn, timeOut: rec.timeOut, rawTimeIn: rec.originalTimeIn || rec.rawTimeIn });
   }, [doApprove, mergedEmployees, localStatus, usedShifts]);
 
   const doConflict = useCallback(async (recId, choice) => {
@@ -1464,14 +1538,14 @@ export function useCutoffReview(cutoffId) {
       setExcludeReason("");
       setExcludeNote("");
       await refreshApprovals(recId);
-      if (isBNC || otBasis === "cutoff") refreshOTBlocks();
+      refreshOTBlocks(); // every company gets otBlocks now (server 2026-11-27), incl. DayCare + Daily
     } catch {
       setLocalStatus((s) => { const n = { ...s }; delete n[recId]; return n; });
       toast.error("Failed to exclude record");
     } finally {
       setIsSaving(false);
     }
-  }, [token, cutoffId, excludeModal, excludeReason, excludeNote, findRecord, refreshApprovals, isBNC, otBasis, refreshOTBlocks]);
+  }, [token, cutoffId, excludeModal, excludeReason, excludeNote, findRecord, refreshApprovals, refreshOTBlocks]);
 
   // BB-089: PATCH /cutoff-periods/:id/fixed-hours/:fixedHoursId — open cutoffs only
   const openFixedHoursEdit = useCallback((row) => {
@@ -1542,7 +1616,22 @@ export function useCutoffReview(cutoffId) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || "Bulk approve failed");
       const failed = Number(data.data?.failed) || 0;
-      if (failed > 0) {
+      // BB-121: Scheduled bulk leaves multi-shift days (needsShiftPick) and no-shift days (noShift) pending
+      // BB-161: days with a pending OT request (pre-approval rule) are skipped too
+      const skipped = (data.data?.needsShiftPick?.length || 0) + (data.data?.noShift?.length || 0) + (data.data?.otRequestPending?.length || 0);
+      if (skipped > 0 && failed === 0) {
+        const parts = [];
+        if (data.data?.needsShiftPick?.length) parts.push(`${data.data.needsShiftPick.length} need a shift picked (approve them one by one)`);
+        if (data.data?.noShift?.length) parts.push(`${data.data.noShift.length} have no shift that day (add the shift, or use Raw)`);
+        if (data.data?.otRequestPending?.length) parts.push(`${data.data.otRequestPending.length} have a pending OT request (decide it first)`);
+        toast.warning(`${data.data?.approved ?? 0} approved · ${skipped} left pending`, { description: parts.join(" · ") });
+        await refreshApprovals();
+        setLocalStatus((s) => {
+          const n = { ...s };
+          recIds.forEach((id) => { delete n[id]; });
+          return n;
+        });
+      } else if (failed > 0) {
         // BB-149: some rows were refused (e.g. an open training punch). Reload from the
         // server, then drop the optimistic "approved" so refused rows show as pending again.
         toast.warning(
@@ -1558,7 +1647,7 @@ export function useCutoffReview(cutoffId) {
       } else {
         toast.success(`${data.data?.approved ?? toApprove.length} record(s) approved`);
       }
-      if (isBNC || otBasis === "cutoff") refreshOTBlocks();
+      refreshOTBlocks(); // every company gets otBlocks now (server 2026-11-27)
       reloadFacePhotos(); // BB-141: approved punches hide their photos
     } catch (err) {
       setLocalStatus((s) => {
@@ -1568,7 +1657,7 @@ export function useCutoffReview(cutoffId) {
       });
       toast.error(err.message || "Bulk approve failed");
     }
-  }, [token, cutoffId, mergedEmployees, isBNC, otBasis, refreshOTBlocks, reloadFacePhotos, refreshApprovals]);
+  }, [token, cutoffId, mergedEmployees, refreshOTBlocks, reloadFacePhotos, refreshApprovals]);
 
   const doBulkApproveRaw      = useCallback((empId) => doBulkApprove(empId, "raw"),      [doBulkApprove]);
 
@@ -1759,10 +1848,32 @@ export function useCutoffReview(cutoffId) {
 
   const finalizeReady = globalStats.totalPending === 0 && mergedEmployees.length > 0;
 
+  // BB-161: OT pre-approval rule. byKey = "userId|YYYY-MM-DD" → the day's request (approved wins
+  // over pending). The rows read it through OtPreApprovalContext (see OtRequestLine).
+  const otPre = useMemo(() => {
+    const enabled = otPreApproval?.enabled === true;
+    const byKey = new Map();
+    if (enabled) {
+      for (const q of otRequests) {
+        const k = `${q.userId}|${String(q.date).slice(0, 10)}`;
+        const cur = byKey.get(k);
+        if (!cur || (cur.status !== "approved" && q.status === "approved")) byKey.set(k, q);
+      }
+    }
+    return {
+      enabled,
+      byKey,
+      decide: (request, action) => setOtDecision({ request, action }),
+    };
+  }, [otPreApproval, otRequests]);
+
   return {
     cutoffId,
     token,
     router,
+    otPre,              // BB-161
+    otDecision,         // BB-161
+    setOtDecision,      // BB-161
     facePhotos, // BB-141
     cutoff,
     setCutoff,
@@ -1790,6 +1901,7 @@ export function useCutoffReview(cutoffId) {
     setFixedHoursRows,
     gracePeriodMinutes,
     earlyClockInGraceMinutes,
+    earlyClockOutGraceMinutes,
     shiftByTimeLog,
     leaveConflictAutoRevert,
     setLeaveConflictAutoRevert,
@@ -1956,6 +2068,84 @@ export function SyncOverlay({ syncing }) {
 // ─────────────────────────────────────────────────────────────────────────────
 // skip: dialogs a page renders itself (Calendar page: ["exclude"])
 export function CutoffReviewDialogs({ r, skip = [] }) {
+  return (
+    <>
+      <CutoffReviewDialogsInner r={r} skip={skip} />
+      {/* BB-161: approve / reject a day's OT request from a punch row */}
+      <OtDecisionDialog
+        target={r.otDecision}
+        onClose={() => r.setOtDecision(null)}
+        onDone={() => r.refreshApprovals()}
+        API_URL={process.env.NEXT_PUBLIC_API_URL}
+        token={r.token}
+      />
+    </>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// BB-161: OT pre-approval rule on the punch rows (List and Calendar pages)
+// ─────────────────────────────────────────────────────────────────────────────
+export const OtPreApprovalContext = React.createContext(null);
+
+// One line under a regular punch: "OT approved 2h", "OT request pending 2h" + Approve / Reject,
+// or "No OT request" when the punch runs past the shift. Nothing when the rule is off.
+export function OtRequestLine({ rec, className = "" }) {
+  const ot = React.useContext(OtPreApprovalContext);
+  if (!ot?.enabled || !rec || rec.segmentType !== null || !rec.userId || !rec.dateKey) return null;
+  const q = ot.byKey.get(`${rec.userId}|${rec.dateKey}`);
+  if (!q) {
+    if (!rec.pastShiftEnd) return null;
+    return (
+      <div className={`text-[11px] text-neutral-500 ${className}`}>
+        No OT request · paid up to the schedule
+      </div>
+    );
+  }
+  if (q.status === "approved") {
+    return (
+      <div className={`text-[11px] font-medium text-green-700 dark:text-green-400 ${className}`} title={q.reason || undefined}>
+        OT approved {fmtOtHours(q.hours)}
+      </div>
+    );
+  }
+  if (q.status !== "pending") return null;
+  return (
+    <div className={`flex flex-wrap items-center gap-1.5 text-[11px] ${className}`}>
+      <span className="font-medium text-amber-700 dark:text-amber-400" title={q.reason || undefined}>
+        OT request pending {fmtOtHours(q.hours)}
+      </span>
+      <button
+        type="button"
+        onClick={(e) => { e.stopPropagation(); ot.decide(q, "approve"); }}
+        className="rounded border px-1.5 py-0.5 font-medium hover:bg-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        Approve
+      </button>
+      <button
+        type="button"
+        onClick={(e) => { e.stopPropagation(); ot.decide(q, "reject"); }}
+        className="rounded border px-1.5 py-0.5 font-medium text-destructive hover:bg-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        Reject
+      </button>
+    </div>
+  );
+}
+
+// One line near the approve buttons explaining the cap
+export function OtRuleNote({ className = "" }) {
+  const ot = React.useContext(OtPreApprovalContext);
+  if (!ot?.enabled) return null;
+  return (
+    <p className={`text-xs text-neutral-600 dark:text-neutral-400 ${className}`}>
+      <strong>Pre-approval:</strong> paid up to the schedule + approved OT. Early clock-ins and staying
+      past that aren&apos;t paid. Decide a day&apos;s pending OT request before approving its punch.
+    </p>
+  );
+}
+
+function CutoffReviewDialogsInner({ r, skip = [] }) {
   const {
     token,
     router,
@@ -2117,23 +2307,33 @@ export function CutoffReviewDialogs({ r, skip = [] }) {
             </div>
             <p className="text-xs text-neutral-400">Times are in the company timezone: <span className="font-medium text-neutral-600">{companyTimezone}</span></p>
             <div className="space-y-1.5">
-              <Label className="text-xs font-bold uppercase tracking-wide text-neutral-500">Reason for Edit</Label>
+              <Label className="text-xs font-bold uppercase tracking-wide text-neutral-500">Reason for edit <span className="text-red-600">*</span></Label>
               <Input
-                placeholder="Brief reason for this correction (audit trail)..."
+                placeholder="Why the times are changed (required, for the audit trail)"
                 value={editNotes}
+                maxLength={500}
                 onChange={(e) => setEditNotes(e.target.value)}
+                aria-invalid={editNotes.trim().length > 0 && editNotes.trim().length < 5}
               />
+              {/* BB-121: the server requires 5–500 characters (EDIT_REASON_REQUIRED) */}
+              <div className="flex justify-between text-xs">
+                <span className={editNotes.trim().length > 0 && editNotes.trim().length < 5 ? "text-red-600 dark:text-red-400" : "text-neutral-400"}>
+                  {editNotes.trim().length < 5 ? "At least 5 characters." : ""}
+                </span>
+                <span className="text-neutral-400">{editNotes.trim().length}/500</span>
+              </div>
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <Button variant="outline" onClick={() => setEditModal(null)}>Cancel</Button>
               <Button
                 className="bg-green-500 hover:bg-green-600 gap-2"
+                disabled={editNotes.trim().length < 5 || editNotes.trim().length > 500}
                 onClick={() => {
                   doApprove(editModal.rec.id, {
                     approvalMode:   "edit",
                     editedClockIn:  editedClockIn  ? fromCompanyTzInput(editedClockIn,  companyTimezone) : undefined,
                     editedClockOut: editedClockOut ? fromCompanyTzInput(editedClockOut, companyTimezone) : undefined,
-                    notes:          editNotes || undefined,
+                    reason:         editNotes.trim(),
                   });
                   setEditModal(null);
                 }}
@@ -2362,7 +2562,30 @@ export function CutoffReviewDialogs({ r, skip = [] }) {
                     )}
                   </div>
                   <p className={`font-mono text-xs mt-0.5 ${isUsed ? "text-neutral-300 dark:text-neutral-600" : "text-neutral-400"}`}>
-                    {fmtShiftTime(shift.startTime)} – {fmtShiftTime(shift.endTime)}
+                    {(() => {
+                      // BB-121: shown in the company zone; the shift's own zone in small text when it differs
+                      const zone = shift.timeZone || companyTimezone;
+                      const punchIn = shiftPickerModal?.rawTimeIn;
+                      if (!punchIn || !zone || zone === companyTimezone || !/^\d{1,2}:\d{2}$/.test(shift.startTime || "")) {
+                        return <>{fmtShiftTime(shift.startTime)} – {fmtShiftTime(shift.endTime)}</>;
+                      }
+                      const day = new Date(punchIn).toLocaleDateString("en-CA", { timeZone: zone });
+                      const pad = (t) => t.padStart(5, "0");
+                      const sIso = fromCompanyTzInput(`${day}T${pad(shift.startTime)}`, zone);
+                      let eIso = fromCompanyTzInput(`${day}T${pad(shift.endTime)}`, zone);
+                      if (shift.crossesMidnight || new Date(eIso) <= new Date(sIso)) {
+                        const [y, m, d] = day.split("-").map(Number);
+                        const next = new Date(Date.UTC(y, m - 1, d + 1, 12)).toISOString().slice(0, 10);
+                        eIso = fromCompanyTzInput(`${next}T${pad(shift.endTime)}`, zone);
+                      }
+                      const t = (iso, z) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: z });
+                      return (
+                        <>
+                          {t(sIso, companyTimezone)} – {t(eIso, companyTimezone)}
+                          <span className="block font-sans text-[11px]">{fmtShiftTime(shift.startTime)} – {fmtShiftTime(shift.endTime)} {zone.split("/").pop().replace(/_/g, " ")} time</span>
+                        </>
+                      );
+                    })()}
                   </p>
                 </button>
               );

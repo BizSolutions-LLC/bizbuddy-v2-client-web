@@ -1,12 +1,10 @@
 // app/dashboard/company/(Settings)/clock-out-forms/page.jsx
-// BB-129 phase 1: custom clock-out forms (admin / superadmin only).
-import TaskReportForms from "@/components/Dashboard/DashboardContent/CompanyPanel/Settings/TaskReportForms";
+// BB-131: moved into Configurations; old links keep working.
+import { redirect } from "next/navigation";
+import { withQuery } from "@/lib/settingsRedirect";
 
-export const metadata = {
-  title: "Clock-out Forms | BizBuddy",
-  description: "Build questionnaires for employees to answer after a shift",
-};
+export const dynamic = "force-dynamic";
 
-export default function ClockOutFormsPage() {
-  return <TaskReportForms />;
+export default async function Page({ searchParams }) {
+  redirect(withQuery("/dashboard/company/configurations/clock-out-forms", await searchParams));
 }

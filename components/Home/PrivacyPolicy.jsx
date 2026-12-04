@@ -2,7 +2,8 @@
 // BB-145 — privacy policy. Layout: components/Home/legal/LegalDocument.jsx. Draft: Carlo reviews the wording.
 // Kept general on purpose (Carlo, 2026-11-23): name the categories of information, the purposes and
 // who it's shared with, but not how features work. Don't name payment or other providers, don't
-// mention face capture, and don't describe security measures or detection methods.
+// mention face capture (that lives only on /biometric-policy, BB-166), and don't describe security
+// measures or detection methods.
 import Link from "next/link";
 import LegalDocument, { CompanyAddress, LegalList, legalLink } from "@/components/Home/legal/LegalDocument";
 
@@ -37,13 +38,22 @@ const SECTIONS = [
     id: "information-we-collect",
     title: "Information we collect",
     body: (
-      <LegalList
-        items={CATEGORIES.map(([cat, ex]) => (
-          <>
-            <strong className="text-brand-ink">{cat}:</strong> {ex}
-          </>
-        ))}
-      />
+      <>
+        <LegalList
+          items={CATEGORIES.map(([cat, ex]) => (
+            <>
+              <strong className="text-brand-ink">{cat}:</strong> {ex}
+            </>
+          ))}
+        />
+        <p>
+          We don’t create or use biometric identifiers. Our{" "}
+          <Link href="/biometric-policy" className={legalLink}>
+            Biometric Data Policy
+          </Link>{" "}
+          has the details.
+        </p>
+      </>
     ),
   },
   {
