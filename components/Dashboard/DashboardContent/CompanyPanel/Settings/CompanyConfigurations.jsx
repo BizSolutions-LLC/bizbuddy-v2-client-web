@@ -32,7 +32,6 @@ import { useConfirmCompanySave } from "@/components/ui/confirm-company-save";
 import { NewBadge, SettingsSectionHeader } from "./settingsUi"; // BB-131
 import { sectionByTab } from "@/lib/settingsCatalog"; // BB-131
 import { TIMEZONES } from "@/lib/timezones";
-import { CALENDAR_PREVIEW_ONLY } from "@/lib/cutoffCalendarPreview"; // BB-121: Calendar is dev-only
 import { announceTaskReportSetting } from "@/lib/taskReportsApi";
 import { announcePatientBillingSetting } from "@/lib/patientsApi"; // BB-154
 import { TASK_REPORT_MODES, FORM_WINDOW, FORM_WINDOW_PRESETS, fmtWindowHours } from "@/lib/taskReportFormsApi";
@@ -112,7 +111,7 @@ const GUIDE_SECTIONS = [
     desc: "Chooses how the Cutoff pages look for the whole company, admins included.",
     bullets: [
       "List — today's cutoff list and review pages (default)",
-      "Calendar — coming soon (local development only for now)",
+      "Calendar — days in a calendar, with a side panel to review and approve",
       "Saves immediately, no save button needed",
       "Changes only how the page looks, never the hours or approvals",
     ],
@@ -1800,11 +1799,7 @@ function AutoBreakPolicyCard({ loading, draft, setDraft }) {
 // the shared Save bar) so other tabs never send a stale copy of it.
 const CUTOFF_PAGE_VIEWS = [
   { id: "list",     label: "List",     desc: "Today's cutoff list and review pages." },
-  // BB-121 (Carlo, 2026-12-11): Calendar is local/development only. Production builds show it as
-  // "Coming soon" and can't pick it (the server refuses it too: CUTOFF_CALENDAR_NOT_AVAILABLE).
-  CALENDAR_PREVIEW_ONLY
-    ? { id: "calendar", label: "Calendar", desc: "The new grouped view. Not available yet — cutoffs use List.", comingSoon: true }
-    : { id: "calendar", label: "Calendar (dev only)", desc: "The new grouped view. Local development only; not available in production." },
+  { id: "calendar", label: "Calendar", desc: "Days grouped in a calendar, with a side panel to review and approve." },
 ];
 
 function CutoffPageViewCard({ loading, value, canEdit, saving, onChange }) {
@@ -1829,7 +1824,7 @@ function CutoffPageViewCard({ loading, value, canEdit, saving, onChange }) {
             <div className="grid sm:grid-cols-2 gap-3">
               {CUTOFF_PAGE_VIEWS.map((opt) => {
                 const selected = current === opt.id;
-                const disabled = !canEdit || saving || opt.comingSoon;
+                const disabled = !canEdit || saving;
                 return (
                   <button
                     key={opt.id}
@@ -1841,14 +1836,13 @@ function CutoffPageViewCard({ loading, value, canEdit, saving, onChange }) {
                       selected
                         ? "border-orange-400 bg-orange-50 dark:bg-orange-950/20"
                         : "border-neutral-200 bg-white hover:border-orange-200 dark:bg-neutral-900 dark:border-neutral-700"
-                    } ${opt.comingSoon ? "opacity-60" : ""}`}
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className={`text-sm font-semibold ${selected ? "text-orange-700" : "text-neutral-700 dark:text-neutral-300"}`}>
                         {opt.label}
                       </span>
                       {selected && <Check className="w-4 h-4 text-orange-600" />}
-                      {opt.comingSoon && !selected && <Badge variant="outline" className="text-xs">Coming soon</Badge>}
                     </div>
                     <p className="text-xs text-neutral-500 mt-1">{opt.desc}</p>
                   </button>
@@ -2414,7 +2408,7 @@ export default function ModernCompanyConfigurations({ tab: sectionTab = null } =
   const [activeTab,               setActiveTab]               = useState(sectionTab || "time-settings");
   useEffect(() => { if (sectionTab) setActiveTab(sectionTab); }, [sectionTab]); // BB-131
   const [savingCutoffPageView,    setSavingCutoffPageView]    = useState(false); // BB-121
-  // BB-121: supervisors may save this one field during development (server allows a body of only { cutoffPageView }).
+  // BB-121: supervisors may save this one field (server allows a body of only { cutoffPageView }).
   const canEditCutoffPageView = ["admin", "superadmin", "supervisor"].includes((role || "").toLowerCase());
   const [savingTaskReport,        setSavingTaskReport]        = useState(false); // BB-129
   const canEditTaskReport = ["admin", "superadmin"].includes((role || "").toLowerCase());
