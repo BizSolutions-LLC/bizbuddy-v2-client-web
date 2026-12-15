@@ -32,6 +32,7 @@ import { useConfirmCompanySave } from "@/components/ui/confirm-company-save";
 import { NewBadge, SettingsSectionHeader } from "./settingsUi"; // BB-131
 import { sectionByTab } from "@/lib/settingsCatalog"; // BB-131
 import { TIMEZONES } from "@/lib/timezones";
+import { CALENDAR_PREVIEW_ONLY } from "@/lib/cutoffCalendarPreview"; // BB-121: Calendar is dev-only
 import { announceTaskReportSetting } from "@/lib/taskReportsApi";
 import { announcePatientBillingSetting } from "@/lib/patientsApi"; // BB-154
 import { TASK_REPORT_MODES, FORM_WINDOW, FORM_WINDOW_PRESETS, fmtWindowHours } from "@/lib/taskReportFormsApi";
@@ -111,7 +112,7 @@ const GUIDE_SECTIONS = [
     desc: "Chooses how the Cutoff pages look for the whole company, admins included.",
     bullets: [
       "List — today's cutoff list and review pages (default)",
-      "Calendar (preview) — the new grouped view; view only for now, approvals stay in List",
+      "Calendar — coming soon (local development only for now)",
       "Saves immediately, no save button needed",
       "Changes only how the page looks, never the hours or approvals",
     ],
@@ -587,7 +588,7 @@ function TimeDefaultsCard({ loading, draft, setDraft }) {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
             <NumberField label="Default Shift Hours" value={draft?.defaultShiftHours} onChange={(v) => setDraft((o) => ({ ...o, defaultShiftHours: v }))} step="0.25" icon={Timer} />
             <NumberField label="Minimum Lunch Deduction (min)" value={draft?.minimumLunchMinutes} onChange={(v) => setDraft((o) => ({ ...o, minimumLunchMinutes: v }))} step="5" icon={Clock} />
-            <NumberField label="Grace Period (minutes)" value={draft?.gracePeriodMinutes ?? 15} onChange={(v) => setDraft((o) => ({ ...o, gracePeriodMinutes: v }))} step="5" icon={AlertCircle} helpText="Allowed lateness before deductions apply" />
+            <NumberField label="Grace Period (minutes)" value={draft?.gracePeriodMinutes ?? 15} onChange={(v) => setDraft((o) => ({ ...o, gracePeriodMinutes: v }))} step="5" icon={AlertCircle} helpText="Allowed lateness: a clock-in this late or less is paid from the shift start. 0 = off. Default 15." />
           </div>
         )}
       </CardContent>
@@ -1662,7 +1663,7 @@ function DayCareSettingsCard({ loading, draft, setDraft }) {
               onChange={(v) => setDraft((o) => ({ ...o, earlyClockOutGraceMinutes: v }))}
               step="5"
               icon={AlarmClock}
-              helpText="Driver/Aide and Driver PM employees who clock out within this window before their scheduled PM shift end will have their clock-out snapped to the shift end time. Does not apply to regular employees."
+              helpText="A clock-out this many minutes or less before the shift end is paid to the shift end on Raw approval (every employee, and Driver PM). The punch itself isn't changed. 0 = off. Default 20."
             />
           </div>
         )}
@@ -1799,8 +1800,11 @@ function AutoBreakPolicyCard({ loading, draft, setDraft }) {
 // the shared Save bar) so other tabs never send a stale copy of it.
 const CUTOFF_PAGE_VIEWS = [
   { id: "list",     label: "List",     desc: "Today's cutoff list and review pages." },
-  // BB-121: the Calendar list page is built; its review page still opens the List review for now.
-  { id: "calendar", label: "Calendar (preview)", desc: "A preview of the new grouped view — view only for now; approvals stay in List." },
+  // BB-121 (Carlo, 2026-12-11): Calendar is local/development only. Production builds show it as
+  // "Coming soon" and can't pick it (the server refuses it too: CUTOFF_CALENDAR_NOT_AVAILABLE).
+  CALENDAR_PREVIEW_ONLY
+    ? { id: "calendar", label: "Calendar", desc: "The new grouped view. Not available yet — cutoffs use List.", comingSoon: true }
+    : { id: "calendar", label: "Calendar (dev only)", desc: "The new grouped view. Local development only; not available in production." },
 ];
 
 function CutoffPageViewCard({ loading, value, canEdit, saving, onChange }) {

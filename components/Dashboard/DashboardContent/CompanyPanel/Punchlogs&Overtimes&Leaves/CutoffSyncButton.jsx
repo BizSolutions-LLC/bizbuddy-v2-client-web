@@ -52,10 +52,10 @@ function stepDetail(step, tz) {
 }
 
 function StepIcon({ status, n }) {
-  if (status === "done") return <span className="w-7 h-7 rounded-full bg-green-600 text-white flex items-center justify-center"><Check className="w-4 h-4" strokeWidth={3} /></span>;
-  if (status === "running") return <Loader2 className="w-7 h-7 text-orange-600 animate-spin" />;
-  if (status === "failed") return <span className="w-7 h-7 rounded-full bg-red-600 text-white flex items-center justify-center"><X className="w-4 h-4" strokeWidth={3} /></span>;
-  return <span className="w-7 h-7 rounded-full border-2 border-neutral-300 text-neutral-400 text-xs font-bold flex items-center justify-center dark:border-neutral-600">{n}</span>;
+  if (status === "done") return <span className="w-7 h-7 shrink-0 rounded-full bg-green-600 text-white flex items-center justify-center"><Check className="w-4 h-4" strokeWidth={3} /></span>;
+  if (status === "running") return <Loader2 className="w-7 h-7 shrink-0 text-orange-600 animate-spin" />;
+  if (status === "failed") return <span className="w-7 h-7 shrink-0 rounded-full bg-red-600 text-white flex items-center justify-center"><X className="w-4 h-4" strokeWidth={3} /></span>;
+  return <span className="w-7 h-7 shrink-0 rounded-full border-2 border-neutral-300 text-neutral-400 text-xs font-bold flex items-center justify-center dark:border-neutral-600">{n}</span>;
 }
 
 export default function CutoffSyncButton({ token, cutoffId, tz, lastSync, onDone, onRunningChange }) {
@@ -162,7 +162,7 @@ export default function CutoffSyncButton({ token, cutoffId, tz, lastSync, onDone
           title={last?.at ? `Last synced ${fmtDay(last.at, tz)}, ${fmtClock(last.at, tz)}${last.by?.name ? ` by ${last.by.name}` : ""}` : "Not synced yet"}
         >
           {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-          {running ? `Syncing · ${current} of ${steps.length || 3}` : "Sync"}
+          {running ? `Syncing ${current}/${steps.length || 3}` : "Sync"}
         </button>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-[min(92vw,380px)] p-0 overflow-hidden">
@@ -186,7 +186,7 @@ export default function CutoffSyncButton({ token, cutoffId, tz, lastSync, onDone
           {(steps.length ? steps : ["employees", "punches", "recalculate"].map((key) => ({ key, status: "waiting" }))).map((st, i) => (
             <div key={st.key} className="flex items-start gap-3 py-3">
               <StepIcon status={startError && !job ? "waiting" : st.status} n={i + 1} />
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <p className={`text-sm font-semibold ${st.status === "waiting" ? "text-neutral-400" : "text-neutral-900 dark:text-neutral-100"}`}>
                   {STEP_LABEL[st.key] || st.key}{st.key === "punches" && since ? ` added since ${fmtClock(since, tz)}` : ""}
                 </p>
@@ -206,10 +206,10 @@ export default function CutoffSyncButton({ token, cutoffId, tz, lastSync, onDone
           {summary && <p className="text-neutral-700 dark:text-neutral-300"><strong>Done.</strong> {summary}</p>}
           {!running && (
             <div className="flex items-center justify-between gap-2">
-              <span className="text-neutral-400">
+              <span className="min-w-0 flex-1 text-neutral-400">
                 {last?.at ? `Last synced ${fmtDay(last.at, tz)}, ${fmtClock(last.at, tz)}${last.by?.name ? ` by ${last.by.name}` : ""}` : "Not synced yet"}
               </span>
-              <button type="button" onClick={start} className="h-8 px-3 rounded-md bg-orange-700 hover:bg-orange-800 text-white font-semibold dark:bg-orange-600">
+              <button type="button" onClick={start} className="shrink-0 whitespace-nowrap h-8 px-3 rounded-md bg-orange-700 hover:bg-orange-800 text-white font-semibold dark:bg-orange-600">
                 {job || lost || startError ? "Sync again" : "Start sync"}
               </button>
             </div>

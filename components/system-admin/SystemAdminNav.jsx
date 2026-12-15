@@ -28,6 +28,7 @@ import {
   Server,
   CreditCard,
   Mail,
+  MessageSquarePlus,
 } from "lucide-react";
 import {
   DropdownMenu,
@@ -57,6 +58,7 @@ const moreItems = [
   { href: "/system-admin/subscription-plans", label: "Subscription plans", icon: CreditCard },
   { href: "/system-admin/requests", label: "Request logs", icon: ScrollText },
   { href: "/system-admin/emails", label: "Emails", icon: Mail }, // BB-140
+  { href: "/system-admin/feedback", label: "Feedback", icon: MessageSquarePlus }, // BB-112
   { href: "/system-admin/server", label: "Live Server", icon: Server },
 ];
 

@@ -79,8 +79,8 @@ export default function OverviewAdmin() {
           <StatTile loading={loading} label="Beyond schedule" value={fmtHours(beyond)} hint="Worked minus scheduled hours" />
         )}
         <StatTile loading={loading} label="Absences" value={s.absences != null ? fmtNum(num(s.absences)) : "—"}
-          hint={s.scheduledShifts != null ? `of ${fmtNum(num(s.scheduledShifts))} scheduled days` : "Leave and holidays not counted"}
-          info="Scheduled days already over with no punch. Approved leave and company holidays never count." />
+          hint={s.scheduledShifts != null ? `of ${fmtNum(num(s.scheduledShifts))} scheduled days` : "Leave and Holiday Leave not counted"}
+          info="Scheduled days already over with no punch. Approved leave and Holiday Leave days never count. Other holidays are normal days." />
         <StatTile loading={loading} label="Coverage" value={fmtPct(s.coverageRate)} hint="Scheduled days with a punch" />
         <StatTile loading={loading} label="Reliability" value={fmtPct(reliability)} hint="On time and not early"
           info="Share of scheduled days started on time (within grace) and not ended early." />

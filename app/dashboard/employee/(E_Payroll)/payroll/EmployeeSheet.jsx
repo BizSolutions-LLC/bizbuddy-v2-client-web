@@ -86,6 +86,7 @@ const HOURS_COLUMNS = [
   { key: 'driverHours', label: 'Driver Hrs', align: 'right' },
   { key: 'trainingHours', label: 'Training Hrs', align: 'right' },
   { key: 'ptoHours', label: 'PTO', align: 'right' },
+  { key: 'hlHours', label: 'HL', align: 'right' }, // BB-169 Holiday Leave
   { key: 'totalPunchHours', label: 'Total Punch Hrs', align: 'right' },
 ];
 
@@ -183,13 +184,17 @@ function mapPayrollExportEntry(emp) {
   const driver = Number(emp.DriverHours) || 0;
   const training = Number(emp.TrainingHours) || 0;
   const pto = Number(emp.PTO) || 0;
+  // BB-169: Holiday Leave. For fixed-hours employees the server takes it out of RegularHours
+  // (fixed − PTO − HL), so it has to be added back here or the total comes up short.
+  const hl = Number(emp.HLHours) || 0;
   return {
     regularHours: regular,
     overtimeHours: ot,
     driverHours: driver,
     trainingHours: training,
     ptoHours: pto,
-    totalPunchHours: +(regular + ot + driver + training + pto).toFixed(2),
+    hlHours: hl,
+    totalPunchHours: +(regular + ot + driver + training + pto + hl).toFixed(2),
   };
 }
 
@@ -764,6 +769,7 @@ const EmployeeSheet = () => {
           driverHours: null,
           trainingHours: null,
           ptoHours: null,
+          hlHours: null,
           totalPunchHours: null,
         };
       }
@@ -783,6 +789,7 @@ const EmployeeSheet = () => {
       driverHours: null,
       trainingHours: null,
       ptoHours: null,
+      hlHours: null,
       totalPunchHours: null,
     }));
   }, []);
@@ -1571,6 +1578,7 @@ const EmployeeSheet = () => {
         driverHours: null,
         trainingHours: null,
         ptoHours: null,
+        hlHours: null,
         totalPunchHours: null,
         grossPay: null,
         taxes: null,
@@ -2231,9 +2239,10 @@ const EmployeeSheet = () => {
         if (row.driverHours != null) acc.driver += row.driverHours;
         if (row.trainingHours != null) acc.training += row.trainingHours;
         if (row.ptoHours != null) acc.pto += row.ptoHours;
+        if (row.hlHours != null) acc.hl += row.hlHours;
         return acc;
       },
-      { totalPunch: 0, regular: 0, ot: 0, driver: 0, training: 0, pto: 0 }
+      { totalPunch: 0, regular: 0, ot: 0, driver: 0, training: 0, pto: 0, hl: 0 }
     );
   }, [filteredRows]);
 
@@ -2306,6 +2315,7 @@ const EmployeeSheet = () => {
         base['Driver Hrs'] = formatHours(row.driverHours);
         base['Training Hrs'] = formatHours(row.trainingHours);
         base.PTO = formatHours(row.ptoHours);
+        base.HL = formatHours(row.hlHours);
         base['Total Punch Hrs'] = formatHours(row.totalPunchHours);
       }
 
@@ -2383,6 +2393,7 @@ const EmployeeSheet = () => {
       case 'driverHours':
       case 'trainingHours':
       case 'ptoHours':
+      case 'hlHours':
       case 'totalPunchHours':
         return formatHours(row[key]);
       case 'grossPay':
@@ -2965,7 +2976,7 @@ const EmployeeSheet = () => {
                         <td
                           key={col.key}
                           className={`px-3 py-1.5 border border-gray-300 whitespace-nowrap ${
-                            ['employeeId', 'payRate', 'driverPayRate', 'regularHours', 'overtimeHours', 'driverHours', 'trainingHours', 'ptoHours', 'totalPunchHours', 'grossPay', 'taxes', 'deductions', 'netPay', 'futaDeduction', 'suiDeduction', 'ettDeduction', ...TAX_COLUMNS.map((c) => c.key)].includes(col.key)
+                            ['employeeId', 'payRate', 'driverPayRate', 'regularHours', 'overtimeHours', 'driverHours', 'trainingHours', 'ptoHours', 'hlHours', 'totalPunchHours', 'grossPay', 'taxes', 'deductions', 'netPay', 'futaDeduction', 'suiDeduction', 'ettDeduction', ...TAX_COLUMNS.map((c) => c.key)].includes(col.key)
                               ? 'font-mono text-xs'
                               : 'text-sm'
                           } ${col.key === 'name' ? 'font-medium text-gray-900' : 'text-gray-700'} ${
@@ -3127,6 +3138,7 @@ const EmployeeSheet = () => {
                         {col.key === 'driverHours' && formatHours(hoursTotals.driver)}
                         {col.key === 'trainingHours' && formatHours(hoursTotals.training)}
                         {col.key === 'ptoHours' && formatHours(hoursTotals.pto)}
+                        {col.key === 'hlHours' && formatHours(hoursTotals.hl)}
                         {col.key === 'totalPunchHours' && formatHours(hoursTotals.totalPunch)}
                         {col.key === 'grossPay' && formatCurrency(salaryTotals.gross)}
                         {col.isEarningInput &&

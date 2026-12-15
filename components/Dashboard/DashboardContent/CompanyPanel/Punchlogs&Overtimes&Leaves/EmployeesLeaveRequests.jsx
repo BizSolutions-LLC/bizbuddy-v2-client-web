@@ -42,7 +42,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import CutoffDateRangeFilter, { periodRangeKey } from "@/components/common/CutoffDateRangeFilter";
 import { normalizeLeaveMatrixRow, resolveLeavePayOutcome } from "@/lib/leaveBalanceUtils";
-import { sharedLeaveWindows } from "@/lib/leaveWindows";
+import { sharedLeaveWindows, workedText } from "@/lib/leaveWindows";
 import LeaveWindowsHint from "@/components/common/LeaveWindowsHint";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL;
@@ -170,6 +170,16 @@ const LeaveDayList = ({ days, companyTz, className = "" }) => {
               <div className="min-w-0 flex flex-col">
                 <span>{toLocalDate(entries[0].date).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })}</span>
                 {!shared && <LeaveWindowsHint windows={entries[0].windows} companyTz={companyTz} />}
+                {/* BB-168: the part of the day that was worked (sent for pending requests) */}
+                {entries[0].punches?.length > 0 && (
+                  <span className="text-[11px] text-muted-foreground">worked {workedText(entries[0].punches)}</span>
+                )}
+                {/* BB-168: a punch was honored and the day cut down to the time not worked */}
+                {entries.some((d) => d.shortened) && (
+                  <span className="text-[11px] text-muted-foreground" title="Part of this day was worked; the leave covers only the rest of the shift and the difference was returned to the balance.">
+                    Shortened{entries.find((d) => d.shortened)?.originalHours != null ? ` from ${entries.find((d) => d.shortened).originalHours}h` : ""} · part of the day was worked
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2 flex-shrink-0">
                 {entries.map((d, i) => (
@@ -180,7 +190,7 @@ const LeaveDayList = ({ days, companyTz, className = "" }) => {
                       <Badge variant="outline" title={REVERT_EXPLANATION} className="cursor-help text-slate-700 border-slate-300 bg-slate-50 dark:text-slate-300 dark:border-slate-700 dark:bg-slate-800/40">
                         Reverted
                       </Badge>
-                    ) : (
+                    ) : d.isPaid == null ? null : ( // paid/unpaid is decided at approval
                       <Badge variant="outline" className={d.isPaid ? "text-green-700 border-green-300 bg-green-50" : "text-amber-700 border-amber-300 bg-amber-50"}>
                         {d.isPaid ? "Paid" : "Unpaid"}
                       </Badge>
@@ -220,6 +230,8 @@ export default function SupervisorLeaveRequests() {
   // Actual day-by-day paid/unpaid outcome — GET /:id/days, fetched when the detail dialog opens on a decided request
   const [dayBreakdown, setDayBreakdown] = useState([]);
   const [dayBreakdownLoading, setDayBreakdownLoading] = useState(false);
+  // BB-168: pending requests get a preview of what the leave covers: { totalHours } (null = decided)
+  const [dayPreview, setDayPreview] = useState(null);
 
   // BB-124 (added task): company zone, so leave times only name their zone when it
   // differs (e.g. Manila shifts in a Los Angeles company). null → zone always shown.
@@ -432,12 +444,23 @@ export default function SupervisorLeaveRequests() {
     if (!token) return;
     setLoading(true);
     try {
-      const res = await fetch(`${API_URL}/api/leaves`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.message || "Failed to fetch leave requests");
-      setLeaves(data.data || []);
+      // BB-121 follow-up: the server sends at most 50 leaves per call by default (newest start date
+      // first), so older requests were missing here and the ?leaveId= link couldn't find them.
+      // Load every page at the server's maximum (200) until pagination.hasMore is false.
+      const PAGE = 200;
+      const all = [];
+      for (let offset = 0; ; offset += PAGE) {
+        const res = await fetch(`${API_URL}/api/leaves?limit=${PAGE}&offset=${offset}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.message || "Failed to fetch leave requests");
+        const rows = data.data || [];
+        all.push(...rows);
+        const hasMore = data.pagination ? data.pagination.hasMore : rows.length === PAGE;
+        if (!hasMore || rows.length === 0) break;
+      }
+      setLeaves(all);
     } catch (err) {
       toast.error(err.message || "Failed to fetch leave requests");
     } finally {
@@ -485,19 +508,28 @@ export default function SupervisorLeaveRequests() {
       .finally(() => setPreviewLoading(false));
   }, [actionDialog.open, actionDialog.request, token]);
 
-  // GET /api/leaves/:id/days — post-decision actual outcome, shown in the detail dialog
+  // GET /api/leaves/:id/days — shown in the detail dialog: the actual outcome once decided, or
+  // (BB-168) what the leave would cover while it's pending
   useEffect(() => {
     const status = detailDialog.request?.status;
-    if (!detailDialog.open || !detailDialog.request || !token || !["approved", "rejected", "reverted"].includes(status)) {
-      setDayBreakdown([]);
-      return;
+    setDayBreakdown([]);
+    setDayPreview(null);
+    if (!detailDialog.open || !detailDialog.request || !token || !["pending", "pending_secondary", "approved", "rejected", "reverted"].includes(status)) {
+      setDayBreakdownLoading(false);
+      return undefined;
     }
+    let cancelled = false; // another request opened meanwhile: drop this answer
     setDayBreakdownLoading(true);
     fetch(`${API_URL}/api/leaves/${detailDialog.request.id}/days`, { headers: { Authorization: `Bearer ${token}` } })
       .then((r) => r.ok ? r.json() : Promise.reject())
-      .then((data) => setDayBreakdown(Array.isArray(data.data) ? data.data : []))
-      .catch(() => setDayBreakdown([]))
-      .finally(() => setDayBreakdownLoading(false));
+      .then((data) => {
+        if (cancelled) return;
+        setDayBreakdown(Array.isArray(data.data) ? data.data : []);
+        setDayPreview(data.preview ? { totalHours: data.totalHours } : null);
+      })
+      .catch(() => {})
+      .finally(() => { if (!cancelled) setDayBreakdownLoading(false); });
+    return () => { cancelled = true; };
   }, [detailDialog.open, detailDialog.request, token]);
 
   const handleAction = async () => {
@@ -791,16 +823,21 @@ export default function SupervisorLeaveRequests() {
           </>
         )}
 
-        {/* Actual day-by-day outcome — GET /:id/days, only meaningful once a decision has been made */}
-        {isDecided && (dayBreakdownLoading || dayBreakdown.length > 0) && (
+        {/* GET /:id/days — the actual outcome once decided; what the leave covers while pending (BB-168) */}
+        {(dayBreakdownLoading || dayBreakdown.length > 0) && (
           <>
-            <DetailSectionLabel>Actual Day-by-Day Outcome</DetailSectionLabel>
+            <DetailSectionLabel>{isDecided ? "Actual Day-by-Day Outcome" : "What This Leave Covers"}</DetailSectionLabel>
             {dayBreakdownLoading ? (
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
                 <Loader2 className="h-3 w-3 animate-spin" /> Loading…
               </div>
             ) : (
-              <LeaveDayList days={dayBreakdown} companyTz={companyTz} />
+              <>
+                <LeaveDayList days={dayBreakdown} companyTz={companyTz} />
+                {dayPreview?.totalHours != null && (
+                  <DetailRow label="Total leave" value={`${dayPreview.totalHours}h`} valueClassName="text-orange-600 font-semibold" />
+                )}
+              </>
             )}
           </>
         )}

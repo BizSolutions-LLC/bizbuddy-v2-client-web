@@ -76,7 +76,7 @@ export default function OverviewEmployee() {
         <StatTile loading={loading} label="Late clock-ins" value={fmtNum(t.lateIns)} hint="After shift start + grace" />
         <StatTile loading={loading} label="Early clock-outs" value={t.earlyOuts != null ? fmtNum(t.earlyOuts) : "—"} hint="Before shift end − grace" />
         <StatTile loading={loading} label="Absences" value={fmtNum(t.absences)}
-          hint={t.leaveDays ? `${fmtNum(t.leaveDays)} leave day${t.leaveDays === 1 ? "" : "s"} not counted` : "Leave and holidays not counted"} />
+          hint={t.leaveDays ? `${fmtNum(t.leaveDays)} leave day${t.leaveDays === 1 ? "" : "s"} not counted` : "Leave and Holiday Leave not counted"} />
         <StatTile loading={loading} label="Usual hours" value={`${usualIn} – ${usualOut}`} hint="Typical first clock-in and last clock-out" />
       </TileGrid>
 

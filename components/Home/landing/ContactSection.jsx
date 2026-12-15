@@ -1,6 +1,6 @@
 // components/Home/landing/ContactSection.jsx
 // BB-145 — contact details + message form. Sends to the server's public contact endpoint
-// (docs/server-request-BB-145-contact-form.md). Spam protection: hidden honeypot field + time-to-submit,
+// (POST /api/public/contact). Spam protection: hidden honeypot field + time-to-submit,
 // both checked on the server along with rate limits. If sending fails, the visitor gets an
 // "email us directly" link that pre-fills their email app.
 "use client";

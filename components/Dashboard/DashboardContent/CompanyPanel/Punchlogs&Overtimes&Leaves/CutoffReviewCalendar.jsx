@@ -8,7 +8,7 @@
 //   - days are bucketed in the company time zone from the response.
 // Phase 2 (not here yet): B&C shift-picker specifics, fixed-hours summary/edit, Training-day dialog.
 //
-// Redesign 2026-11-27 (docs/BizBuddy-cutoff-review.html): employee list on the right, Sun–Sat calendar
+// Redesign 2026-11-27: employee list on the right, Sun–Sat calendar
 // with a Week column, in-page List | Calendar, day opens Inline (under its week) or in a Side panel,
 // one-decision day panel for a single staff punch ("Approve with OT" / "No OT" / Exclude), clean-day
 // bulk approve, auto-advance + Undo, keyboard shortcuts. Other day types keep the detailed rows.
@@ -29,7 +29,6 @@ import {
   GraduationCap,
   GitMerge,
   CheckCircle2,
-  TrendingUp,
   ChevronLeft,
   ChevronRight,
   ChevronDown,
@@ -52,16 +51,31 @@ import {
 } from "@/components/ui/dialog";
 import { toast, Toaster } from "sonner";
 import { CALENDAR_PREVIEW_ONLY as PREVIEW, PREVIEW_TIP, listViewHref } from "@/lib/cutoffCalendarPreview";
+import { openFeedback } from "@/components/common/FeedbackWidget"; // BB-121 "Report a problem"
 import {
   enumeratePeriodDays,
   fmtShiftTime,
   fromCompanyTzInput,
+  toCompanyTzInput,
+  shiftWindowFor,
   SEGMENT_LABELS,
   useCutoffReview,
   CutoffReviewDialogs,
   OtPreApprovalContext, // BB-161
   OtRequestLine,        // BB-161
   OtRuleNote,           // BB-161
+  buildCutoffReport,    // BB-112 "Report a problem"
+  FixedHoursSummary,    // BB-170
+  ABSENCE_REASON,       // BB-170
+  holidayLeaveByIso,    // BB-169
+  partOfDayBlocks,      // BB-168
+  partOfDayShort,       // BB-168
+  schedulePick,         // BB-168
+  shownShiftOf,         // BB-168
+  shiftLeaveNote,       // BB-168
+  fullyOnLeave,         // BB-168
+  SHIFT_ON_LEAVE_MSG,   // BB-168
+  fmtHLHours,           // BB-169
 } from "./cutoffReviewShared";
 import { CutoffHistoryButton } from "./cutoffPeriodsShared"; // BB-149 follow-up
 import { FacePhotoProvider, FacePhotoIcons, FacePhotoViewer } from "./cutoffFacePhotos"; // BB-141
@@ -315,6 +329,12 @@ const BANNER = {
  * Server note: lateness within grace is stored as 0, so "grace" = after the window start but
  * not flagged beyond grace by the server.
  */
+/** BB-121: late grace window in ms, as the server reads it — 0 = off (no grace), null = default 15 min */
+const lateGraceMs = (graceMin) => {
+  const g = graceMin ?? 15;
+  return g > 0 ? (g * 60 + 59) * 1000 : 0;
+};
+
 function analyzeDriverDay(group, windowMin, graceMin) {
   const segs  = group.segments;
   const first = segs[0];
@@ -329,7 +349,8 @@ function analyzeDriverDay(group, windowMin, graceMin) {
     entryIdx = idx === -1 ? segs.length - 1 : idx;
   }
   const entry = segs[entryIdx];
-  const noAm  = entryIdx > 0 && first?.segmentType === "driver_am";
+  // BB-168: an AM window paid by approved leave isn't a missed run
+  const noAm  = entryIdx > 0 && first?.segmentType === "driver_am" && !first.segmentOnLeave;
 
   let inState = null;
   if (entry?.segmentStartIso && rawIn) {
@@ -338,10 +359,11 @@ function analyzeDriverDay(group, windowMin, graceMin) {
     // (15-min grace → up to 7:00:59 is within grace for 6:45). The server's own flag isn't always
     // there for Driver/Aide punches, so it's only a fallback.
     const lateMs = new Date(rawIn) - new Date(entry.segmentStartIso);
-    const beyond = lateMs > ((graceMin ?? 15) * 60 + 59) * 1000 || (entryIdx === 0 && first.lateStatus === "beyond_grace");
+    const beyond = lateMs > lateGraceMs(graceMin) || (entryIdx === 0 && first.lateStatus === "beyond_grace");
     if (late > 0) inState = { kind: beyond ? "late" : "grace", mins: late };
     else if (late < 0) inState = { kind: "early", mins: -late };
     else inState = { kind: "ontime", mins: 0 };
+    if (late > 0 && entry.segmentOnLeave) inState = { kind: "leave", mins: late }; // BB-168: the leave pays those minutes
   }
 
   let outState = null;
@@ -350,6 +372,13 @@ function analyzeDriverDay(group, windowMin, graceMin) {
     const d = minutesBetween(last.segmentEndIso, rawOut);
     outState = d > 0 ? { kind: "past", mins: d } : d < 0 ? { kind: "leftEarly", mins: -d } : { kind: "exact" };
     if (outState.kind === "past" && last.segmentType === "driver_pm") outState.seg = "PM";
+    if (outState.kind === "leftEarly" && last.segmentOnLeave) outState = { kind: "leave", mins: -d }; // BB-168
+  }
+  // BB-121 item 9: the system closed the punch, so it's not a real clock-out: never "left early" or
+  // "past window". `mins` = how long before the last window's end it closed (0 = at or after it).
+  if (rawOut && segs.some((x) => x.autoClockOut)) {
+    const d = last?.segmentEndIso ? minutesBetween(last.segmentEndIso, rawOut) : 0;
+    outState = { kind: "autoOut", mins: d < 0 ? -d : 0, what: `${SEGMENT_LABELS[last?.segmentType] || "last"} window` };
   }
 
   // "Early Regular?": beyond grace AND within the company's early clock-in grace
@@ -376,18 +405,28 @@ const clockedHours = (items) => items.reduce((sum, it) => {
   return sum + leafsOf(it).reduce((x, p) => x + span(p.originalTimeIn || p.rawTimeIn, p.originalTimeOut || p.rawTimeOut), 0);
 }, 0);
 
+// BB-168: late / left early on a shift with approved leave — the leave pays that time
+const COVERED_CHIP = { kind: "neutral", label: "Covered by leave" };
+
 const inChip = (s) => {
   if (!s) return null;
   if (s.kind === "late")  return { kind: "late",    label: `Late ${s.mins}m` };
   if (s.kind === "grace") return { kind: "grace",   label: `Late ${s.mins}m · grace` };
   if (s.kind === "early") return { kind: "ok",      label: `✓ On time · ${s.mins}m early` };
+  if (s.kind === "leave") return COVERED_CHIP;
   return { kind: "ok", label: "✓ On time" };
 };
+// BB-121 item 9: "Auto clock-out · 75m before the Driver PM window ended" / "Auto clock-out"
+const autoOutLabel = (s) => (s?.mins > 0 ? `Auto clock-out · ${s.mins}m before the ${s.what || "window"} ended` : "Auto clock-out");
+
 const outChip = (s) => {
   if (!s) return null;
   if (s.kind === "noOut")     return { kind: "missing", label: "No clock-out" };
   if (s.kind === "past")      return { kind: "past",    label: `+${s.mins}m ${s.seg || "past window"}` };
   if (s.kind === "leftEarly") return { kind: "early",   label: `Left ${s.mins}m early` };
+  if (s.kind === "leave")     return COVERED_CHIP;
+  // `auto`: shown amber while pending, grey once decided (the row picks the colour)
+  if (s.kind === "autoOut")   return { kind: "grace", auto: true, label: autoOutLabel(s) };
   return null;
 };
 
@@ -417,10 +456,17 @@ const punchInState = (p) => {
  */
 const rawPayHours = (seg, isLast, a, graceMin) => {
   if (!seg.segmentStartIso || !seg.segmentEndIso) return Number(seg.hours) || 0;
+  if (seg.segmentOnLeave) { // BB-168: real punch inside the window, no grace (the last segment runs to the real clock-out)
+    if (!a.rawIn || !a.rawOut) return 0;
+    const from = Math.max(new Date(a.rawIn).getTime(), new Date(seg.segmentStartIso).getTime());
+    const out  = new Date(a.rawOut).getTime();
+    const to   = isLast ? out : Math.min(out, new Date(seg.segmentEndIso).getTime());
+    return to > from ? Math.max(0, (to - from - lunchOverlapMs(seg.lunchBreak, from, to)) / 3600000) : 0;
+  }
   const start = new Date(seg.segmentStartIso).getTime();
   const end   = new Date(seg.segmentEndIso).getTime();
   const rawIn = a.rawIn ? new Date(a.rawIn).getTime() : start;
-  const graceMs = ((graceMin ?? 15) * 60 + 59) * 1000; // same window as the server
+  const graceMs = lateGraceMs(graceMin); // same window as the server (0 = off)
   const lateMs  = rawIn - start;
   const inMs  = lateMs > 0 && lateMs <= graceMs ? start : Math.max(rawIn, start);
   const outMs = isLast && a.rawOut ? new Date(a.rawOut).getTime() : end;
@@ -435,15 +481,42 @@ function segmentRow(seg, i, n, a, tz, graceMin) {
   const isMissed = i < a.entryIdx;              // window ended before the clock-in
   const canS = seg.actions?.includes("approve-schedule");
   const canA = seg.actions?.includes("approve-raw");
-  const lunchMs = lunchOverlapMs(seg.lunchBreak, seg.segmentStartIso, seg.segmentEndIso);
-  const schedH = seg.segmentStartIso && seg.segmentEndIso
+  // BB-168: approved leave on this window → Schedule pays only the worked part of it
+  const leave    = seg.segmentOnLeave || null;
+  const onlyLeave = fullyOnLeave(leave);
+  const from = leave && !onlyLeave ? leave.workedStart : seg.segmentStartIso;
+  const to   = leave && !onlyLeave ? leave.workedEnd   : seg.segmentEndIso;
+  const lunchMs = onlyLeave ? 0 : lunchOverlapMs(seg.lunchBreak, from, to);
+  const schedH = onlyLeave ? 0 : leave
+    ? Math.max(0, (new Date(to) - new Date(from) - lunchMs) / 3600000)
+    : seg.segmentStartIso && seg.segmentEndIso
     ? Math.max(0, (new Date(seg.segmentEndIso) - new Date(seg.segmentStartIso) - lunchMs) / 3600000) // lunch unpaid in Schedule too
     : null;
   const actH   = rawPayHours(seg, isLast, a, graceMin);
   const lunchMin = Math.round(lunchMs / 60000);
 
   let options = [], pick = null, helper = {}, chips = [], matches = false;
-  if (isLast && a.outState?.kind === "noOut") {
+  // BB-121 item 9: the last window starts after the system's close time → Actual is 0h
+  const autoNote = isLast && a.outState?.kind === "autoOut" && a.rawOut && seg.segmentStartIso && new Date(a.rawOut) <= new Date(seg.segmentStartIso)
+    ? "Actual is 0h because the system closed the punch before this window."
+    : null;
+  if (leave) {
+    chips.push({ kind: "neutral", label: onlyLeave && a.rawOut ? "On leave" : "Partly on leave" });
+    if (!a.rawOut) { // still open: the worked part isn't known yet
+      options = ["hold"]; pick = "hold";
+      helper  = { hold: "Unpaid until the punch is fixed" };
+      if (isLast) chips.push(outChip(a.outState));
+    } else {
+      options = onlyLeave ? ["actual"] : ["schedule", "actual"];
+      pick    = onlyLeave ? "actual" : "schedule";
+      helper  = {
+        schedule: "Pays the time worked; the leave pays the rest",
+        actual:   onlyLeave && actH < 0.005 ? "Nothing worked in this window; the leave pays it" : "Pays what was worked, no grace",
+      };
+      matches = !onlyLeave && canS && Math.abs(schedH - actH) < 0.005; // same hours either way: nothing to choose
+      if (isLast && ["past", "autoOut"].includes(a.outState?.kind)) chips.push(outChip(a.outState));
+    }
+  } else if (isLast && a.outState?.kind === "noOut") {
     options = ["hold", "schedule"]; pick = "hold";
     helper  = { hold: "Unpaid until the punch is fixed", schedule: "Pays the window" };
     chips.push(outChip(a.outState));
@@ -470,7 +543,9 @@ function segmentRow(seg, i, n, a, tz, graceMin) {
     pick   = "actual"; // Carlo: past the window → Actual (the extra time may count toward OT); left early → Actual
     helper = {
       schedule: k === "past" ? `Caps at the ${fmtTime(seg.segmentEndIso, tz)} window` : "Pays the full window",
-      actual:   k === "past" ? "Pays what was worked · may count toward OT" : "Pays what was worked",
+      actual:   k === "past" ? "Pays what was worked · may count toward OT"
+              : k === "autoOut" ? `Pays only to ${fmtTime(a.rawOut, tz)}, when the system closed the punch`
+              : "Pays what was worked",
     };
     options = pick === "schedule" ? ["schedule", "actual"] : ["actual", "schedule"];
     chips.push(outChip(a.outState));
@@ -489,17 +564,19 @@ function segmentRow(seg, i, n, a, tz, graceMin) {
     windowText: `${fmtTime(seg.segmentStartIso, tz)} – ${fmtTime(seg.segmentEndIso, tz)}`,
     actIn:  isMissed ? null : isEntry ? a.rawIn : seg.segmentStartIso,
     actOut: isMissed ? null : isLast ? a.rawOut : seg.segmentEndIso,
-    missed: isMissed,
+    missed: isMissed || (onlyLeave && !!a.rawOut),
+    scheduleBlocked: onlyLeave && !!a.rawOut,
     inState:  isEntry ? a.inState  : null,
     outState: isLast  ? a.outState : null,
     chips: chips.filter(Boolean),
     options, pick, helper, matches,
-    matchText: "punches match the window",
+    matchText: leave ? "time worked · the leave pays the rest" : "punches match the window",
     lunchMin,
     hours: { schedule: schedH, actual: actH, hold: 0 },
     scheduleLabel: "Schedule",
     bulkSchedule: true,
     earlyRegular: isEntry ? a.earlyRegular : null,
+    autoNote,
   };
 }
 
@@ -524,24 +601,34 @@ function staffAnalysis(p, tz, graceMin, shiftMap, earlyOutMin = 20) {
   const rawOut = p.originalTimeOut || p.rawTimeOut;
   // /approvals has no shift times for regular punches → fall back to the punch's shift from /api/timelogs
   const sh   = shiftMap?.[p.timeLogId];
-  const sIn  = shiftHHMM(p.scheduleInfo?.shiftStart || sh?.start);
-  const sOut = shiftHHMM(p.scheduleInfo?.shiftEnd   || sh?.end);
+  // BB-121: neither has this punch's shift (e.g. a Manila shift for an LA company) → the server's
+  // best-match shift, the same one the "best match" window line shows and the approval reads.
+  // BB-168: on a day with several shifts, the shift being paid comes first (the only one left after
+  // leave, else the best match) — a 4:20 AM punch used to show the 8:00 – 10:00 AM shift.
+  const multi = shownShiftOf(p);
+  const sug  = multi || (!(p.scheduleInfo?.shiftStart || sh?.start) ? p.suggestedShift : null);
+  const sIn  = shiftHHMM(multi ? multi.startTime : p.scheduleInfo?.shiftStart || sh?.start || sug?.startTime);
+  const sOut = shiftHHMM(multi ? multi.endTime   : p.scheduleInfo?.shiftEnd   || sh?.end   || sug?.endTime);
   if (!rawIn || !sIn || !sOut) return null;
+  // BB-168: approved leave on that shift: null | { workedStart, workedEnd, workedHours }
+  const shifts = p.availableShifts || [];
+  const leave  = (multi || (shifts.length === 1 ? shifts[0] : shifts.find((x) => shiftHHMM(x.startTime) === sIn)))?.onLeave || null;
 
   // Server (after v2.11.26): read the shift in its own zone, falling back to the company zone.
   // The punch's day and the shift times are both taken in that zone. Display stays in the company zone.
-  const zone     = sh?.tz || tz;
+  const zone     = multi ? multi.timeZone || tz : sh?.tz || sug?.timeZone || tz;
   const dateStr  = new Date(rawIn).toLocaleDateString("en-CA", { timeZone: zone });
   const startIso = fromCompanyTzInput(`${dateStr}T${sIn}`, zone);
   let endIso     = fromCompanyTzInput(`${dateStr}T${sOut}`, zone);
-  if (sh?.crossesMidnight || new Date(endIso) <= new Date(startIso)) {
+  if ((multi ? multi.crossesMidnight : sh?.crossesMidnight || sug?.crossesMidnight) || new Date(endIso) <= new Date(startIso)) {
     endIso = fromCompanyTzInput(`${isoAddDays(dateStr, 1)}T${sOut}`, zone); // end is the next day
   }
 
-  const graceMs = ((graceMin ?? 15) * 60 + 59) * 1000;            // same limit as the server
+  const graceMs = lateGraceMs(graceMin);                           // same limit as the server (0 = off)
   const lateMs  = new Date(rawIn) - new Date(startIso);
   const late    = minutesBetween(startIso, rawIn);
-  const inState = late > 0 ? { kind: lateMs > graceMs ? "late" : "grace", mins: late }
+  const inState = late > 0 && leave ? { kind: "leave", mins: late } // BB-168: the leave pays those minutes
+                : late > 0 ? { kind: lateMs > graceMs ? "late" : "grace", mins: late }
                 : late < 0 ? { kind: "early", mins: -late }
                 : { kind: "ontime", mins: 0 };
 
@@ -550,6 +637,9 @@ function staffAnalysis(p, tz, graceMin, shiftMap, earlyOutMin = 20) {
   else {
     const d = minutesBetween(endIso, rawOut);
     outState = d > 0 ? { kind: "past", mins: d, seg: "past shift" } : d < 0 ? { kind: "leftEarly", mins: -d } : { kind: "exact" };
+    if (leave && d < 0) outState = { kind: "leave", mins: -d }; // BB-168
+    // BB-121 item 9: system close → not "left early" / "past shift"
+    if (p.autoClockOut) outState = { kind: "autoOut", mins: d < 0 ? -d : 0, what: "shift" };
   }
 
   const S = new Date(startIso).getTime(), E = new Date(endIso).getTime();
@@ -566,8 +656,11 @@ function staffAnalysis(p, tz, graceMin, shiftMap, earlyOutMin = 20) {
   //   Raw       = the real punch with the grace rules — late within grace → shift start, beyond → real;
   //               early clock-out within Early Clock-Out Grace → shift end, beyond → real; early in / late out count.
   const earlyOutMs = (earlyOutMin ?? 20) * 60000;
-  const actIn  = withinGrace ? S : I;
-  const actOut = O != null && O < E && E - O <= earlyOutMs ? E : O;
+  // BB-168: with approved leave on the shift, no grace: Raw is the real punch
+  const actIn  = withinGrace && !leave ? S : I;
+  const actOut = !leave && O != null && O < E && E - O <= earlyOutMs ? E : O;
+  // … and Scheduled is the worked part of the shift (0h when none of it was worked)
+  const W = leave && !fullyOnLeave(leave) ? { a: new Date(leave.workedStart).getTime(), b: new Date(leave.workedEnd).getTime() } : null;
   // Punch entirely outside the shift (Scheduled still pays the shift; shown as a hint)
   const outside  = I >= E || (O != null && O <= S);
   return {
@@ -575,8 +668,10 @@ function staffAnalysis(p, tz, graceMin, shiftMap, earlyOutMin = 20) {
     shiftTz: zone !== tz ? zone : null, // set only when the shift was entered in another zone
     lunchMin: p.lunchDeductionMinutes != null ? p.lunchDeductionMinutes : Math.round(lunchOverlapMs(p.lunchBreak, rawIn, rawOut) / 60000),
     // What each approval would store (the server's three buttons):
-    schedH: net(S, E),                                  // Scheduled = Approve Schedule (full shift)
-    otH:    net(S, O != null ? Math.max(O, E) : E),     // With OT   = Approve Schedule + withOT
+    onLeave: leave,
+    schedH: leave ? (W ? net(W.a, W.b) : 0) : net(S, E),   // Scheduled = Approve Schedule (full shift; worked part with leave)
+    otH:    leave ? (W ? net(W.a, O != null && O > E ? O : W.b) : 0)
+                  : net(S, O != null ? Math.max(O, E) : E), // With OT   = Approve Schedule + withOT
     actH:   O == null ? null : net(actIn, actOut),      // Raw       = Approve Raw (grace rules)
     actInIso: new Date(actIn).toISOString(), actOutIso: actOut != null ? new Date(actOut).toISOString() : null,
     earlyOutSnapped: actOut !== O,
@@ -604,13 +699,21 @@ function staffRow(p, st, tz) {
   else {
     if (i.kind !== "ontime") chips.push(inChip(i));
     const oc = outChip(o);
-    if (oc) chips.push(oc);
+    if (oc && !(oc === COVERED_CHIP && i.kind === "leave")) chips.push(oc); // one "Covered by leave" is enough
   }
+  const blocked = schedulePick(p).blocked; // BB-168: every shift is fully on leave
 
   let options = [], pick = null, helper = {}, matches = false;
   if (o.kind === "noOut") {
-    options = ["hold", "schedule"]; pick = "hold";
+    options = st.onLeave || blocked ? ["hold"] : ["hold", "schedule"]; pick = "hold";
     helper  = { hold: "Unpaid until the punch is fixed", schedule: `Pays the full ${shiftText} shift` };
+  } else if (blocked) {
+    options = ["actual"]; pick = "actual";
+    helper  = { actual: "Pays what was clocked · the leave already pays the shift" };
+  } else if (st.onLeave) {
+    matches = canS && !fullyOnLeave(st.onLeave) && Math.abs(st.schedH - (st.actH ?? 0)) < 0.005; // same hours either way
+    options = ["schedule", "actual"]; pick = "schedule";
+    helper  = { schedule: "Pays the time worked; the leave pays the rest", actual: "Pays what was clocked, no grace" };
   } else if (i.kind === "ontime" && o.kind === "exact") {
     matches = true;
   } else {
@@ -620,6 +723,7 @@ function staffRow(p, st, tz) {
     if (i.kind === "early") a.push(`includes ${i.mins} early min`);
     if (o.kind === "leftEarly") a.push(st.earlyOutSnapped ? "early clock-out within grace counts to the shift end" : `${o.mins} min early stays unpaid`);
     if (o.kind === "past")  a.push("may count toward OT");
+    if (o.kind === "autoOut") a.push(`only to ${fmtTime(st.rawOut, tz)}, when the system closed the punch`);
     helper = { actual: a.join(" · "), schedule: `Pays the full ${shiftText} shift` };
   }
   options = options.filter((x) => x === "hold" || (x === "schedule" ? canS : canA));
@@ -639,7 +743,8 @@ function staffRow(p, st, tz) {
     outState: o,
     chips,
     options, pick, helper, matches,
-    matchText: "punches match the schedule",
+    matchText: st.onLeave ? "time worked · the leave pays the rest" : "punches match the schedule",
+    scheduleBlocked: blocked,
     lunchMin: st.lunchMin,
     hours: { schedule: st.schedH, actual: st.actH ?? 0, hold: 0 },
     scheduleLabel: "Schedule",
@@ -650,10 +755,17 @@ function staffRow(p, st, tz) {
 function punchRowBasic(p, isBNC) {
   const canS = p.actions?.includes("approve-schedule");
   const canA = p.actions?.includes("approve-raw");
-  const sh = Number(p.scheduledHours) || null;
   const h  = Number(p.hours) || 0;
-  const noSched = p.noSchedule || p.type === "unscheduled" || !p.scheduleInfo;
-  const ins = punchInState(p);
+  // BB-121: non-B&C rows only get here when no shift window could be built (staffAnalysis found none,
+  // not even the best match) → "No schedule", Actual only. The stored scheduledHours isn't this
+  // punch's shift length, so it's never shown as a Schedule preview.
+  const noSched = !isBNC || p.noSchedule || p.type === "unscheduled" || !p.scheduleInfo;
+  // BB-168: approved leave on the shift being paid (the only one left after leave, else the likely one)
+  const { blocked, sole } = schedulePick(p);
+  const paidShift = shownShiftOf(p) || ((p.availableShifts || []).length === 1 ? p.availableShifts[0] : null);
+  const leave = isBNC ? paidShift?.onLeave || null : null;
+  const ins0 = punchInState(p);
+  const ins = leave && (ins0?.kind === "late" || ins0?.kind === "grace") ? { kind: "leave", mins: ins0.mins } : ins0;
 
   let options = [], pick = null, helper = {}, chips = [], matches = false;
   if (noSched) {
@@ -668,14 +780,43 @@ function punchRowBasic(p, isBNC) {
     options = ["actual", "schedule"]; pick = "actual"; // Carlo: any late clock-in defaults to Actual
     helper  = { actual: "Grace covers the late minutes · same hours either way", schedule: "Grace covers the late minutes" };
     chips.push({ kind: "grace", label: "Late · grace" });
-  } else if (!isBNC && sh && Math.abs(h - sh) * 60 < 1) {
-    matches = true;
-  } else if (!isBNC && sh && h > sh) {
-    options = ["schedule", "actual"]; pick = "schedule";
-    helper  = { schedule: "Caps at the scheduled shift", actual: "Pays what was worked" };
   } else {
     options = ["actual", "schedule"]; pick = "actual";
-    helper  = { actual: "Pays what was worked", schedule: isBNC ? "Pick the shift to pay" : "Pays the full shift" };
+    helper  = { actual: "Pays what was worked", schedule: "Pick the shift to pay" };
+  }
+  if (ins?.kind === "leave") chips = [COVERED_CHIP];
+  // BB-121 (server 2026-12-14): B&C opens on Pick shift whenever a shift is plotted that day.
+  // Approve then opens the picker (suggested shift tagged); Actual stays one click away.
+  const bncShifts = isBNC ? (p.availableShifts || []).length : 0;
+  const likely = isBNC ? p.suggestedShift : null;
+  const likelyWin = likely ? p.suggestedWindow : null;
+  let bncSchedH = null;
+  if (isBNC && bncShifts > 0 && canS && !matches) {
+    options = ["schedule", ...options.filter((o) => o !== "schedule")];
+    pick = "schedule";
+    // B&C Scheduled cuts the punch at the shift ("cut, don't fill"). Estimate it on the likely shift:
+    // punch clipped to the shift window, less the same lunch the Actual hours already lost.
+    // An estimate — the shift's own Deductible switch decides the lunch on the server.
+    if (likelyWin && p.rawTimeIn && p.rawTimeOut) {
+      const inMs = new Date(p.rawTimeIn).getTime(), outMs = new Date(p.rawTimeOut).getTime();
+      const clipH = Math.max(0, Math.min(outMs, new Date(likelyWin.endIso).getTime()) - Math.max(inMs, new Date(likelyWin.startIso).getTime())) / 3600000;
+      const lunchH = Math.max(0, (outMs - inMs) / 3600000 - h);
+      bncSchedH = Math.round(Math.max(0, clipH - lunchH) * 100) / 100;
+    }
+    helper = {
+      ...helper,
+      schedule: likely
+        ? `Pays the ${likely.shiftName || "picked"} shift, cut at its start and end${bncSchedH != null ? " · about, lunch per the shift" : ""} · Approve asks which shift`
+        : "Approve asks which shift to pay",
+    };
+    if (leave) {
+      bncSchedH = fullyOnLeave(leave) ? 0 : Math.max(0, Math.round((Number(leave.workedHours) - (p.lunchDeductionMinutes || 0) / 60) * 100) / 100);
+      helper.schedule = `Pays the time worked; the leave pays the rest${sole ? "" : " · Approve asks which shift"}`;
+    }
+    if (blocked) {
+      options = options.filter((o) => o !== "schedule"); pick = "actual";
+      helper.actual = "Pays what was clocked · the leave already pays the shift";
+    }
   }
   options = options.filter((o) => (o === "schedule" ? canS : canA));
   if (!matches && !options.includes(pick)) pick = options[0] ?? null;
@@ -690,6 +831,8 @@ function punchRowBasic(p, isBNC) {
     kind: "punch",
     label: p.punchType === "TRAINING" ? "Training" : "Regular",
     windowText: sched,
+    // "Best match: Whole Day 1 · 7:30 AM – 5:30 PM" next to Pick shift, only on a multi-shift day
+    likelyText: bncShifts > 1 && likely ? `Best match: ${likely.shiftName || "Shift"}${likelyWin ? ` · ${likelyWin.text}` : ""}` : null,
     actInText: p.timeIn,
     actOutText: p.timeOut,
     inState: ins,
@@ -697,8 +840,9 @@ function punchRowBasic(p, isBNC) {
     options, pick, helper, matches,
     matchText: "punches match the schedule",
     lunchMin: Math.round(lunchOverlapMs(p.lunchBreak, p.rawTimeIn, p.rawTimeOut) / 60000),
-    hours: { schedule: isBNC ? null : sh, actual: h, hold: 0 },
-    scheduleLabel: isBNC ? "Pick shift…" : "Schedule",
+    hours: { schedule: isBNC ? bncSchedH : null, actual: h, hold: 0 },
+    scheduleLabel: isBNC && !sole ? "Pick shift…" : "Schedule",
+    scheduleBlocked: isBNC && blocked,
     bulkSchedule: !isBNC,            // B&C needs the shift picker, one at a time
   };
 }
@@ -711,19 +855,19 @@ function dayCellChips(items, windowMin, graceMin, tz, isBNC, shiftMap, earlyOutM
       const a = analyzeDriverDay(it, windowMin, graceMin);
       if (a.noAm) out.push({ kind: "missing", label: "No AM run", side: "in" });
       const c1 = inChip(a.inState);
-      if (c1 && c1.kind !== "ok") out.push({ ...c1, label: a.entryIdx > 0 ? `${c1.label} · ${a.entry?.segmentType === "regular" ? "Reg" : SEGMENT_LABELS[a.entry?.segmentType] || ""}`.trim() : c1.label, side: "in" });
+      if (c1 && c1.kind !== "ok" && c1 !== COVERED_CHIP) out.push({ ...c1, label: a.entryIdx > 0 ? `${c1.label} · ${a.entry?.segmentType === "regular" ? "Reg" : SEGMENT_LABELS[a.entry?.segmentType] || ""}`.trim() : c1.label, side: "in" });
       if (a.earlyRegular) out.push({ kind: "outline", label: "Early Regular?", side: "in" });
       const c2 = outChip(a.outState);
-      if (c2) out.push({ ...c2, side: "out" });
+      if (c2 && c2 !== COVERED_CHIP) out.push({ ...c2, side: "out" });
     } else if (it.type !== "leave" && it.type !== "absent" && it.type !== "unsynced") {
       leafsOf(it).forEach((p) => {
         const st = !isBNC && p.type !== "conflict" ? staffAnalysis(p, tz, graceMin, shiftMap, earlyOutMin) : null;
         if (st?.outside) { out.push({ kind: "neutral", label: "Outside schedule", side: "in" }); return; }
         if (st) {
           const c1 = inChip(st.inState);
-          if (c1 && c1.kind !== "ok" && st.inState.kind !== "ontime") out.push({ ...c1, side: "in" });
+          if (c1 && c1.kind !== "ok" && c1 !== COVERED_CHIP && st.inState.kind !== "ontime") out.push({ ...c1, side: "in" });
           const c2 = outChip(st.outState);
-          if (c2) out.push({ ...c2, side: "out" });
+          if (c2 && c2 !== COVERED_CHIP) out.push({ ...c2, side: "out" });
           return;
         }
         const s = punchInState(p);
@@ -756,6 +900,9 @@ const PayOption = ({ label, hours, selected, onSelect, disabled }) => (
     {hours != null && <span className="font-bold">{fmtH(hours)}</span>}
   </button>
 );
+
+// Saves whose clicked button shows its own spinner (the day panel's spinner line covers the rest)
+const OWN_SPINNER_KEYS = new Set(["approve", "ot", "reg", "raw", "ot-approve", "ot-exclude", "ot-reset", "reset", "remaining"]);
 
 const OPTION_LABEL = { schedule: "Schedule", actual: "Actual", hold: "Hold" };
 
@@ -817,9 +964,9 @@ function paidSpan(rows, a) {
   const segs = rows.filter((r) => r.kind === "segment" && r.rec.localStatus && r.rec.localStatus !== "excluded" && !r.missed);
   if (!segs.length) return null;
   const f = segs[0], l = segs[segs.length - 1];
-  let inIso = f.rec.segmentStartIso;
+  let inIso = f.rec.segmentOnLeave ? f.rec.approvedClockIn || f.rec.segmentStartIso : f.rec.segmentStartIso; // BB-168: worked part only
   if (f.inState?.kind === "late" && paidMode(f) === "actual" && a.rawIn) inIso = a.rawIn;
-  let outIso = l.rec.segmentEndIso;
+  let outIso = l.rec.segmentOnLeave ? l.rec.approvedClockOut || l.rec.segmentEndIso : l.rec.segmentEndIso;
   if (l.outState && l.outState.kind !== "noOut" && paidMode(l) === "actual" && a.rawOut) outIso = a.rawOut;
   return { inIso, outIso };
 }
@@ -867,10 +1014,11 @@ function buildDayModel(d, iso, ctx) {
       if (o?.kind === "noOut") banners.push({ kind: "missing", chip: "No clock-out", strong: "No clock-out.", text: " Ask for a correction, or pay the window." });
       if (o?.kind === "past")  banners.push({ kind: "past", chip: `+${o.mins}m ${o.seg || "past window"}`, strong: `${SEGMENT_LABELS[a.last?.segmentType] || "Last segment"} ran ${o.mins} min long.`, text: ` Clocked out ${fmtTime(a.rawOut, tz)} against a ${fmtTime(a.last?.segmentEndIso, tz)} window.` });
       if (o?.kind === "leftEarly") banners.push({ kind: "early", chip: `Left ${o.mins}m early`, strong: `Clocked out at ${fmtTime(a.rawOut, tz)},`, text: ` ${o.mins} min before the ${SEGMENT_LABELS[a.last?.segmentType] || "last"} window ended.` });
+      if (o?.kind === "autoOut") banners.push({ kind: "grace", out: true, strong: `Auto clock-out at ${fmtTime(a.rawOut, tz)}${o.mins > 0 ? ` · ${o.mins}m before the ${o.what} ended` : ""}.`, text: ` Didn't clock out. Actual pays only to ${fmtTime(a.rawOut, tz)}; use Schedule or Edit if they worked to the end.` });
       // Clock-out banners (no clock-out, past window, left early) belong to the last segment; the rest to the first
       banners.slice(bStart).forEach((b) => {
         if (b.rowId) return;
-        const outSide = b.kind === "past" || b.kind === "early" || b.chip === "No clock-out";
+        const outSide = b.out || b.kind === "past" || b.kind === "early" || b.chip === "No clock-out";
         b.rowId = outSide ? lastId : firstId;
       });
     } else if (it.type === "leave" || it.type === "unsynced" || it.type === "absent") {
@@ -888,6 +1036,7 @@ function buildDayModel(d, iso, ctx) {
           if (o.kind === "noOut") banners.push({ rowId: p.id, kind: "missing", chip: "No clock-out", strong: "No clock-out.", text: " Ask for a correction, or pay to the shift end." });
           if (o.kind === "past")  banners.push({ rowId: p.id, kind: "past", chip: `+${o.mins}m past shift`, strong: `Stayed ${o.mins} min past the shift.`, text: ` Clocked out ${fmtTime(st.rawOut, tz)} against a ${fmtTime(st.endIso, tz)} shift end.` });
           if (o.kind === "leftEarly") banners.push({ rowId: p.id, kind: "early", chip: `Left ${o.mins}m early`, strong: `Clocked out at ${fmtTime(st.rawOut, tz)},`, text: ` ${o.mins} min before the shift ended.` });
+          if (o.kind === "autoOut") banners.push({ rowId: p.id, kind: "grace", strong: `Auto clock-out at ${fmtTime(st.rawOut, tz)}${o.mins > 0 ? ` · ${o.mins}m before the shift ended` : ""}.`, text: ` Didn't clock out. Actual pays only to ${fmtTime(st.rawOut, tz)}; use Schedule or Edit if they worked to the end.` });
         } else {
           if (row.inState?.kind === "late")  banners.push({ rowId: p.id, kind: "late", chip: row.chips[0]?.label, strong: "Clocked in late,", text: ` past the ${g}.` });
           if (row.inState?.kind === "grace") banners.push({ rowId: p.id, kind: "grace", chip: "Late · grace", strong: "Clocked in late,", text: ` inside the ${g}, so it's still paid from the shift start.` });
@@ -941,7 +1090,7 @@ function buildDayModel(d, iso, ctx) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// REDESIGN (2026-11-27, docs/BizBuddy-cutoff-review.html): layout helpers
+// REDESIGN (2026-11-27): layout helpers
 // ─────────────────────────────────────────────────────────────────────────────
 const WEEKDAYS_SUN = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 /** 0 = Sun … 6 = Sat */
@@ -970,7 +1119,8 @@ const writePref = (key, v) => { try { localStorage.setItem(key, v); } catch { /*
  */
 const simpleRowOf = (m) => {
   if (!m || m.driver) return null;
-  if (m.rows.some((x) => x.kind === "leave" || x.kind === "unsynced" || x.kind === "conflict")) return null;
+  // BB-168: a leave that covers only the time not worked still leaves a one-click day (it only adds hours)
+  if (m.rows.some((x) => (x.kind === "leave" && !x.rec.partOfDay) || x.kind === "unsynced" || x.kind === "conflict")) return null;
   const dec = m.rows.filter((x) => x.kind === "segment" || x.kind === "punch");
   if (dec.length !== 1) return null;
   const r = dec[0];
@@ -978,9 +1128,16 @@ const simpleRowOf = (m) => {
   return r;
 };
 
+/** BB-168: the day's leave rows that cover only the part of the shift not worked */
+const partLeavesOf = (m) => (m?.rows || []).filter((x) => x.kind === "leave" && x.rec.partOfDay);
+/** 4c: "Sick Leave 10:00 AM – 2:45 PM · 4.75h · Paid"; two or more blocks: "Sick Leave · 9.91h · Paid" */
+const partLeaveLine = (x) => `${x.rec.leaveInfo?.type || "Leave"}${partOfDayBlocks(x.rec.partOfDay).length === 1 ? " " : " · "}${partOfDayShort(x.rec.partOfDay)}${x.rec.tags?.[0]?.label ? ` · ${x.rec.tags[0].label}` : ""}`;
+
 /** Hours "Approve with OT" would store for a simple day (lunch off) — the OT test uses this, not the
  *  clocked hours (Nov 25: 8.08h clocked but 7.08h paid → no OT). Other days: clocked hours. */
 const withOtHoursOf = (m) => simpleRowOf(m)?.staff?.otH ?? m?.clocked ?? 0;
+
+const COVERED_NOTE = { text: "covered by leave", tone: "text-neutral-400" }; // BB-168
 
 /** Clock-in note: "late 7h 48m" · "late 3m · grace" · "12m early" · "on time" */
 const inNote = (s) => {
@@ -988,6 +1145,7 @@ const inNote = (s) => {
   if (s.kind === "late")  return { text: `late ${fmtDur(s.mins)}`, tone: "text-red-600 dark:text-red-400" };
   if (s.kind === "grace") return { text: `late ${s.mins}m · grace`, tone: "text-amber-700 dark:text-amber-400" };
   if (s.kind === "early") return { text: `${fmtDur(s.mins)} early`, tone: "text-green-700 dark:text-green-400" };
+  if (s.kind === "leave") return COVERED_NOTE;
   return { text: "on time", tone: "text-green-700 dark:text-green-400" };
 };
 const outNote = (s) => {
@@ -995,8 +1153,20 @@ const outNote = (s) => {
   if (s.kind === "noOut")     return { text: "no clock-out", tone: "text-red-600 dark:text-red-400" };
   if (s.kind === "past")      return { text: `${fmtDur(s.mins)} past shift`, tone: "text-orange-700 dark:text-orange-400" };
   if (s.kind === "leftEarly") return { text: `left ${fmtDur(s.mins)} early`, tone: "text-neutral-600 dark:text-neutral-400" };
+  if (s.kind === "autoOut")   return AUTO_OUT_NOTE;
+  if (s.kind === "leave")     return COVERED_NOTE;
   return { text: "on time", tone: "text-neutral-500" };
 };
+
+// BB-121: the system closed the punch at the shift end — the clock-out is a guess, not a real punch
+const AUTO_OUT_NOTE = { text: "auto clock-out", tone: "text-amber-700 dark:text-amber-400 font-semibold" };
+// BB-121 item 9: "Didn't clock out … Actual pays only to 1:30 PM; use Schedule or Edit if they worked to the end."
+const autoOutHint = (rawOut, s, tz) => {
+  const at = rawOut ? fmtTime(rawOut, tz) : "the close time";
+  // the minutes before the end are on the chip next to it, so they aren't repeated here
+  return `Didn't clock out: the system closed the punch at ${at}. Actual pays only to ${at}; use Schedule or Edit if they worked to the end.`;
+};
+const outNoteFor = (rec, s) => (rec?.autoClockOut ? AUTO_OUT_NOTE : outNote(s));
 
 const STATUS_DOT = {
   pending:  "bg-amber-500",
@@ -1202,12 +1372,12 @@ function EmployeeSearch({ value, onChange, total, filters }) {
 // ─────────────────────────────────────────────────────────────────────────────
 export default function CutoffReviewCalendar({ cutoffId }) {
   const router = useRouter();
-  const r = useCutoffReview(cutoffId);
+  const r = useCutoffReview(cutoffId, { lightRefresh: true }); // item 11: reload only /approvals after an action
   const {
     token, cutoff, isLoading,
     mergedEmployees, companyTimezone: tz, isBNC,
     otBasis, dailyOtThresholdHours, cutoffOtThresholdHours, otBlocks, localOTBlockStatus, refreshingOT,
-    doOTBlock, handleApproveSchedule, requestApproveRaw, doReset, doConflict, refreshOTBlocks, facePhotos,
+    handleApproveSchedule, requestApproveRaw, doConflict, facePhotos,
     refreshApprovals, getDepartmentName, gracePeriodMinutes, earlyClockInGraceMinutes, earlyClockOutGraceMinutes, shiftByTimeLog,
   } = r;
 
@@ -1226,7 +1396,16 @@ export default function CutoffReviewCalendar({ cutoffId }) {
   const [view, setView] = useState("calendar");   // in-page: "calendar" | "list" (this employee's days)
   const [openIn, setOpenIn] = useState("inline"); // "inline" | "side"
   const [showDetail, setShowDetail] = useState(false); // simple day → show the detailed rows
-  const [busy, setBusy] = useState(false);
+  // BB-121 items 7 + 11: saves in progress, each { id, isos, key, recIds, blockId }. A save locks only its
+  // own rows (their buttons; the row and its day show a spinner) and spins its button (key). Other rows,
+  // days and "Approve remaining" stay clickable. A save stays listed until the ONE combined /approvals
+  // reload after the last request lands, so the day cell / week column numbers only come from the server.
+  const [saves, setSaves] = useState([]);
+  const inFlightRef = useRef(0);      // requests still out
+  const doneRef = useRef([]);         // [{ id, recIds }] landed, waiting for the combined reload
+  const reloadTimerRef = useRef(null);
+  const saveSeqRef = useRef(0);
+  useEffect(() => () => clearTimeout(reloadTimerRef.current), []);
   const [lastAction, setLastAction] = useState(null); // { text, recId }
   const [shiftPick, setShiftPick] = useState(null);   // { iso, row, kind, shifts } — multi-shift day, Scheduled needs a pick
   const [hintDismissed, setHintDismissed] = useState({}); // { [empId]: true }
@@ -1311,6 +1490,16 @@ export default function CutoffReviewCalendar({ cutoffId }) {
   }, [employees, search, otOnly, openOnly]);
 
   const emp = employees.find((e) => e.id === selectedId) || visibleEmployees[0] || null;
+  // BB-170: a fixed-hours employee's absent rostered days (plain YYYY-MM-DD) → cells, list rows, day panel
+  const absentByIso = {};
+  (emp?.fixedHours?.absences?.absentDates || []).forEach((d) => { if (d?.date) absentByIso[String(d.date).slice(0, 10)] = d; });
+  const absentText = (a) => `Absent · ${ABSENCE_REASON[a.reason] || a.reason} · −${fmtH(a.deductedHours)}`;
+  // BB-169: applied Holiday Leave days (paid, never Absent). Worked hours that day are paid on top.
+  const hlByIso = holidayLeaveByIso(emp?.holidayLeave, emp?.id);
+  const hlText = (g, punched) => `${g.holidayName} · Holiday Leave ${fmtHLHours(g.hours)}${punched ? " · paid Holiday Leave plus hours worked" : ""}`;
+  const HLChip = ({ g, punched, className = "" }) => (
+    <span title={hlText(g, punched)} className={`max-w-full truncate px-1.5 py-px rounded border border-blue-200 text-[10px] leading-tight font-bold whitespace-nowrap text-blue-700 dark:border-blue-900 dark:text-blue-300 ${className}`}>HL {fmtHLHours(g.hours)}</span>
+  );
 
   const days = useMemo(() => {
     if (!emp) return {};
@@ -1318,10 +1507,12 @@ export default function CutoffReviewCalendar({ cutoffId }) {
   }, [emp, periodDays]);
 
   // ── Overtime (server blocks only) ────────────────────────────────────────
-  const ruleLabel = otBasis === "cutoff" ? `Cutoff ${cutoffOtThresholdHours ?? "—"}h`
-    : otBasis === "weekly" ? "Weekly (not calculated yet)"
-    : otBasis === "daily" ? `Daily ${dailyThr}h`
+  const ruleText = otBasis === "cutoff" ? (cutoffOtThresholdHours != null ? `OT past ${cutoffOtThresholdHours}h a cutoff` : "OT by cutoff")
+    : otBasis === "weekly" ? "OT weekly (not calculated yet)"
+    : otBasis === "daily" ? `OT past ${dailyThr}h a day`
     : null;
+  // Header's grey line: department · pay date · OT rule
+  const headerMeta = [getDepartmentName(cutoff?.departmentId), cutoff?.paymentDate && `Pays ${fmtShortDate(cutoff.paymentDate)}`, ruleText].filter(Boolean).join(" · ");
   const periodBlock = isCutoffBasis ? (emp?.otBlocks?.[0] ?? null) : null;
   const blockByIso = useMemo(() => {
     if (isCutoffBasis || !emp) return {};
@@ -1366,6 +1557,10 @@ export default function CutoffReviewCalendar({ cutoffId }) {
   // Header: OT to decide (hours of pending blocks) · days left to review (all employees)
   const headerOT    = employees.reduce((s, e) => s + e.pendingOTHours, 0);
   const headerLeft  = employees.reduce((s, e) => s + e.toReview, 0);
+  const headerTodo  = [
+    headerLeft > 0 && `${headerLeft} day${headerLeft === 1 ? "" : "s"}`,
+    headerOT > 0.005 && `${fmtH(headerOT)} OT`,
+  ].filter(Boolean).join(" · "); // "" = nothing left
 
   // ── "The shift on file may be wrong" (≥70% of days late by about the same amount, ≥3h) ──
   const shiftHint = useMemo(() => {
@@ -1393,7 +1588,9 @@ export default function CutoffReviewCalendar({ cutoffId }) {
     if (!row || row.rec.localStatus) return false;
     if (row.staff.inState.kind === "late" || row.staff.outState.kind === "noOut" || row.staff.outside) return false;
     if (!row.rec.actions?.includes("approve-schedule")) return false;
-    if (row.rec.shiftsKnown && (row.rec.availableShifts || []).length !== 1) return false; // no shift, or a shift pick needed
+    const { blocked, sole } = schedulePick(row.rec); // BB-168
+    if (blocked) return false;
+    if (row.rec.shiftsKnown && (row.rec.availableShifts || []).length !== 1 && !sole) return false; // no shift, or a shift pick needed
     if (blockByIso[iso]) return false;
     if (isDaily && withOtHoursOf(m) > dailyThr + 0.005) return false;
     return true;
@@ -1404,6 +1601,79 @@ export default function CutoffReviewCalendar({ cutoffId }) {
   // ─────────────────────────────────────────────────────────────────────────
   const API = process.env.NEXT_PUBLIC_API_URL;
   const authJson = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+  const { setLocalStatus, setApprovingIds, setResetIds } = r;
+
+  /** A day is saving while one of our saves touches it, or while the shared code is saving one of its
+   *  punches (Edit dialog, shift picker: approvingIds until /approvals has reloaded) */
+  const daySaving = (iso) => !!iso && (saves.some((x) => x.isos.includes(iso)) || !!dayModels[iso]?.rows?.some((rw) => rw.rec?.isApproving));
+  /** item 11: a row is locked only while its own request (or the reload after it) is pending */
+  const rowSavingId = (recId) => saves.some((x) => x.recIds.includes(recId));
+  const rowSaving = (rec) => !!rec && (!!rec.isApproving || rowSavingId(rec.id));
+  const blockSaving = (blockId) => saves.some((x) => x.blockId === blockId);
+
+  const markRows = (ids, on) => {
+    if (!ids.length) return;
+    setApprovingIds((st) => { const n = new Set(st); ids.forEach((id) => (on ? n.add(id) : n.delete(id))); return n; });
+  };
+  /** Start a save: lock its rows (isApproving → spinners) and hold any pending reload */
+  const beginSave = ({ isos = [], key = null, recIds = [], blockId = null }) => {
+    const id = ++saveSeqRef.current;
+    inFlightRef.current += 1;
+    clearTimeout(reloadTimerRef.current);
+    markRows(recIds, true);
+    setSaves((st) => [...st, { id, isos: isos.filter(Boolean), key, recIds, blockId }]);
+    return id;
+  };
+  /** A request landed (ok or not): once none is out, reload /approvals once, ~300 ms after the last one */
+  const endSave = (id, recIds = []) => {
+    inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+    doneRef.current.push({ id, recIds });
+    clearTimeout(reloadTimerRef.current);
+    if (inFlightRef.current === 0) reloadTimerRef.current = setTimeout(runReload, 300);
+  };
+  const runReload = async () => {
+    if (inFlightRef.current > 0) return; // a later save schedules it
+    const batch = doneRef.current.splice(0);
+    if (!batch.length) return;
+    // Only /approvals: it carries the OT blocks too; timelogs and the cutoff don't change on an approval.
+    await refreshApprovals(batch.flatMap((b) => b.recIds), { timelogs: false });
+    const done = new Set(batch.map((b) => b.id));
+    setSaves((st) => st.filter((x) => !done.has(x.id)));
+  };
+
+  /** PATCH one approval (approve / exclude) as its own save. `release`: show the row's new status as soon
+   *  as the answer comes (multi-punch rows); its hours and the day's totals still wait for the reload. */
+  const patchApproval = async (rec, body, { isos, key, release = false }) => {
+    const id = beginSave({ isos, key, recIds: [rec.id] });
+    try {
+      const res = await fetch(`${API}/api/cutoff-periods/${cutoffId}/approvals/${rec.id}`, {
+        method: "PATCH", headers: authJson, body: JSON.stringify(body),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const e = new Error(j?.code === "OT_REQUEST_PENDING"
+          ? "This day has a pending OT request. Approve or reject it first, then approve the punch."
+          : j?.message || j?.error || "");
+        e.code = j?.code || null;
+        throw e;
+      }
+      setLocalStatus((st) => ({ ...st, [rec.id]: j?.data?.status === "excluded" || body.action === "exclude" ? "excluded" : "approved" }));
+      if (release) markRows([rec.id], false);
+      return j;
+    } catch (err) {
+      markRows([rec.id], false); // only this row goes back; the others keep their result
+      throw err;
+    } finally {
+      endSave(id, [rec.id]);
+    }
+  };
+
+  /** The clicked button while it saves: a spinner in place of the label (label kept invisible so the width holds) */
+  const savingLabel = (iso, key, label) => (saves.some((x) => x.key === key && (iso == null || x.isos.includes(iso)))
+    ? <span className="relative inline-flex items-center justify-center" aria-label="Saving"><span className="invisible">{label}</span><Loader2 className="absolute w-3.5 h-3.5 animate-spin" /></span>
+    : label);
+  const isoOfRec = (recId) => Object.keys(dayModels).find((i) => dayModels[i]?.rows?.some((rw) => rw.rec?.id === recId)) || selectedDay;
 
   const choose = (recId, opt) => setPicks((p) => ({ ...p, [recId]: opt }));
   const clearPick = (recId) => setPicks((p) => { const n = { ...p }; delete n[recId]; return n; });
@@ -1448,18 +1718,21 @@ export default function CutoffReviewCalendar({ cutoffId }) {
    *   "reg"     No OT    = Approve Schedule (and decline an OT block if one shows up)
    *   "approve" Approve  = Approve Schedule (day not over 8h / Cutoff basis)
    *   "raw"     Raw      = Approve Raw; any OT block stays pending to decide on the approved day
-   * Two calls until the per-day OT ticket ships (docs/server-request-ot-day-decisions.md).
+   * Two calls until the per-day OT ticket ships.
    */
   const decideDay = async (iso, row, kind, shiftId = null) => {
-    if (PAUSED || busy || !emp) return;
+    if (PAUSED || !emp || rowSaving(row.rec)) return;
     const empId = emp.id;
     // Scheduled needs the day's shift: several → pick one first (SHIFT_REQUIRED); none → refused (NO_SHIFT_FOR_DAY)
     const shifts = row.rec.availableShifts || [];
     if (kind !== "raw" && !row.rec.localStatus && row.rec.shiftsKnown && !shiftId) {
       if (shifts.length === 0) { toast.warning(NO_SHIFT_MSG); return; }
-      if (shifts.length > 1) { setShiftPick({ iso, row, kind, shifts }); return; }
+      const { blocked, sole } = schedulePick(row.rec); // BB-168
+      if (blocked) { toast.warning(SHIFT_ON_LEAVE_MSG); return; }
+      if (sole) shiftId = sole.id; // leave ruled out the others: nothing to ask
+      else if (shifts.length > 1) { setShiftPick({ iso, row, kind, shifts }); return; }
     }
-    setBusy(true);
+    const saveId = beginSave({ isos: [iso], key: kind, recIds: [row.rec.id] });
     try {
       if (!row.rec.localStatus) {
         const res = await fetch(`${API}/api/cutoff-periods/${cutoffId}/approvals/${row.rec.id}`, {
@@ -1470,11 +1743,12 @@ export default function CutoffReviewCalendar({ cutoffId }) {
         });
         if (!res.ok) {
           let j = {}; try { j = await res.json(); } catch { /* non-JSON */ }
-          if (j.code === "SHIFT_REQUIRED" && shifts.length > 1) { setShiftPick({ iso, row, kind, shifts }); return; }
+          if (j.code === "SHIFT_REQUIRED" && shifts.length > 1) { markRows([row.rec.id], false); setShiftPick({ iso, row, kind, shifts }); return; }
           if (j.code === "NO_SHIFT_FOR_DAY") throw new Error(NO_SHIFT_MSG);
           throw new Error(j.message || "Failed to approve");
         }
         setApprovedModes((m) => ({ ...m, [row.rec.id]: kind === "raw" ? "actual" : "schedule" }));
+        setLocalStatus((st) => ({ ...st, [row.rec.id]: "approved" }));
       }
       let otNote = "";
       if (isDaily && (kind === "ot" || kind === "reg")) {
@@ -1494,56 +1768,121 @@ export default function CutoffReviewCalendar({ cutoffId }) {
       } else if (kind === "raw") {
         otNote = " on Raw";
       }
-      await refreshApprovals(row.rec.id);
-      refreshOTBlocks();
-      facePhotos?.reload?.(); // BB-141: approved punches hide their photos
+      // the combined reload (endSave) brings the paid hours and the recomputed OT; photos reload with it
       setLastAction({ text: `Approved ${fmtIsoDay(iso)}${otNote}`, recId: row.rec.id });
       advanceFrom(iso);
     } catch (err) {
+      markRows([row.rec.id], false);
       toast.error(err?.message || "Failed to approve");
     } finally {
-      setBusy(false);
+      endSave(saveId, [row.rec.id]);
     }
   };
 
   /** OT decision on an already approved day (Daily) */
+  /** PATCH an OT block, then wait for the refreshed blocks. Not the shared doOTBlock: that one shows
+   *  the new status before the server answers. isos = days it touches ([] for a period block). */
+  const patchBlock = async (isos, key, blockId, action) => {
+    if (PAUSED || blockSaving(blockId)) return false;
+    const saveId = beginSave({ isos, key, blockId });
+    try {
+      const res = await fetch(`${API}/api/cutoff-periods/${cutoffId}/ot-blocks/${blockId}`, {
+        method: "PATCH", headers: authJson, body: JSON.stringify({ action }),
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.message || "");
+      }
+      return true;
+    } catch (err) {
+      toast.error(err?.message || (action === "reset" ? "Couldn't reset the OT" : "Couldn't save the OT decision"));
+      return false;
+    } finally {
+      endSave(saveId); // the combined /approvals reload brings the blocks
+    }
+  };
+
   const decideBlock = async (iso, block, action) => {
-    if (PAUSED || busy) return;
-    await doOTBlock(block.id, action);
+    if (!(await patchBlock([iso], `ot-${action}`, block.id, action))) return;
     setLastAction({ text: `${action === "approve" ? "OT approved" : "No OT"} · ${fmtIsoDay(iso)}`, recId: null });
     advanceFrom(iso);
   };
 
-  const resetDay = (row) => {
-    if (PAUSED) return;
-    setLastAction(null);
-    doReset(row.rec.id);
+  // BB-121: Edit — the shared Edit dialog (rendered by CutoffReviewDialogs), prefilled with the real
+  // punch in the company zone. Never part of "Approve remaining": it needs times and a reason per row.
+  const openEdit = (rec) => {
+    if (PAUSED || !rec) return;
+    const inIso  = rec.originalTimeIn  || rec.rawTimeIn;
+    const outIso = rec.originalTimeOut || rec.rawTimeOut;
+    r.setEditModal({ rec });
+    r.setEditedClockIn(inIso ? toCompanyTzInput(inIso, tz) : "");
+    r.setEditedClockOut(outIso ? toCompanyTzInput(outIso, tz) : "");
+    r.setEditNotes("");
   };
-  const undoLast = () => {
-    if (PAUSED || !lastAction?.recId) return;
-    doReset(lastAction.recId);
+
+  // BB-121: a decided OT block back to pending (the punches stay as they are)
+  const resetBlock = async (iso, block) => {
+    if (await patchBlock([iso], "ot-reset", block.id, "reset")) {
+      setLastAction({ text: `OT back to pending · ${fmtIsoDay(iso)}`, recId: null });
+    }
+  };
+
+  /** Punch back to pending as its own save (item 11). `release`: show it pending as soon as the server
+   *  answers (multi-punch rows); hours and totals wait for the combined reload. */
+  const resetRec = async (recId, key, { release = false } = {}) => {
+    if (PAUSED || !recId || rowSavingId(recId)) return;
     setLastAction(null);
+    const saveId = beginSave({ isos: [isoOfRec(recId)], key, recIds: [recId] });
+    try {
+      const res = await fetch(`${API}/api/cutoff-periods/${cutoffId}/approvals/${recId}/reset`, { method: "PATCH", headers: authJson });
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.message || "");
+      }
+      setResetIds((st) => new Set([...st, recId]));
+      setLocalStatus((st) => { const n = { ...st }; delete n[recId]; return n; });
+      if (release) markRows([recId], false);
+    } catch (err) {
+      markRows([recId], false);
+      toast.error(err?.message || "Couldn't reset the approval");
+    } finally {
+      endSave(saveId, [recId]);
+    }
+  };
+  const resetDay = (row) => resetRec(row.rec.id, "reset");
+  const undoLast = () => { if (lastAction?.recId) resetRec(lastAction.recId, "undo"); };
+
+  /** BB-168: the one shift leave left to pick, sent with Scheduled. On a normal shift (paid in full) only
+   *  when it's the day's only punch, so two punches never both get the whole shift. */
+  const soleShiftOf = (rec, model) => {
+    const { sole } = schedulePick(rec);
+    if (!sole) return null;
+    const punches = (model?.rows || []).filter((x) => x.kind === "punch" && x.rec.localStatus !== "excluded").length;
+    return sole.onLeave || punches <= 1 ? sole : null;
+  };
+  const shiftIdFor = (rec, model = null) => {
+    const sole = soleShiftOf(rec, model);
+    return sole ? { shiftId: sole.id } : {};
   };
 
   /** "Approve N clean days": sequential PATCHes (Schedule, like "Approve"), then ONE /approvals reload */
   const approveClean = async () => {
     if (PAUSED || bulkBusy || !cleanIsos.length) return;
+    // item 11: in parallel (the server is safe with it), skipping rows already being saved; one reload after
+    const items = cleanIsos.map((iso) => ({ iso, row: simpleRowOf(dayModels[iso]) })).filter((x) => x.row && !rowSaving(x.row.rec));
+    if (!items.length) return;
     setBulkBusy(true);
-    let ok = 0, failed = 0;
-    for (const iso of cleanIsos) {
-      const row = simpleRowOf(dayModels[iso]);
-      try {
-        const res = await fetch(`${API}/api/cutoff-periods/${cutoffId}/approvals/${row.rec.id}`, {
-          method: "PATCH", headers: authJson,
-          body: JSON.stringify({ action: "approve", approvalMode: "schedule" }),
-        });
-        if (!res.ok) throw new Error();
-        ok++;
-      } catch { failed++; }
-    }
-    await refreshApprovals();
-    refreshOTBlocks();
-    facePhotos?.reload?.(); // BB-141: approved punches hide their photos
+    const recIds = items.map((x) => x.row.rec.id);
+    const saveId = beginSave({ isos: items.map((x) => x.iso), key: "clean", recIds });
+    const results = await Promise.allSettled(items.map(({ row }) =>
+      fetch(`${API}/api/cutoff-periods/${cutoffId}/approvals/${row.rec.id}`, {
+        method: "PATCH", headers: authJson,
+        body: JSON.stringify({ action: "approve", approvalMode: "schedule", ...shiftIdFor(row.rec) }),
+      }).then((res) => { if (!res.ok) throw new Error(); })));
+    const failedIds = recIds.filter((_, i) => results[i].status === "rejected");
+    const ok = recIds.length - failedIds.length, failed = failedIds.length;
+    markRows(failedIds, false);
+    endSave(saveId, recIds);
     setBulkBusy(false);
     if (failed === 0) toast.success(`${ok} clean day${ok === 1 ? "" : "s"} approved`);
     else toast.warning(`${ok} approved, ${failed} failed`);
@@ -1553,49 +1892,75 @@ export default function CutoffReviewCalendar({ cutoffId }) {
 
   // Detailed rows (phase-1 fallback for Driver/Aide, B&C, leave, conflicts, several punches…)
   const approveOne = (row) => {
-    if (PAUSED) return;
+    if (PAUSED || rowSaving(row.rec)) return;
     const pick = row.matches ? (row.options.includes("schedule") || row.rec.actions?.includes("approve-schedule") ? "schedule" : "actual") : dayModel.effPick(row);
     if (pick === "hold") return;
-    clearPick(row.rec.id);
-    setApprovedModes((m) => ({ ...m, [row.rec.id]: row.matches ? "actual" : pick }));
-    if (pick === "schedule") handleApproveSchedule(row.rec);
-    else requestApproveRaw(row.rec.id);
+    const rec = row.rec;
+    if (pick === "schedule" && schedulePick(rec).blocked) { toast.warning(SHIFT_ON_LEAVE_MSG); return; } // BB-168
+    clearPick(rec.id);
+    setApprovedModes((m) => ({ ...m, [rec.id]: row.matches ? "actual" : pick }));
+    // item 11: the plain cases go out as this row's own save (only this row locks; one combined reload).
+    // A picker (several shifts / B&C) or the no-schedule Raw confirm still goes through the shared flow.
+    const shifts = rec.availableShifts || [];
+    const direct = pick === "schedule"
+      ? rec.segmentType != null || (!isBNC && (!rec.shiftsKnown || shifts.length === 1)) || !!soleShiftOf(rec, dayModel)
+      : !rec.noSchedule;
+    if (!direct) {
+      if (pick === "schedule") handleApproveSchedule(rec);
+      else requestApproveRaw(rec.id);
+      return;
+    }
+    patchApproval(rec, { action: "approve", ...(pick === "schedule" ? { approvalMode: "schedule", ...shiftIdFor(rec, dayModel) } : { approvalMode: "raw" }) }, { isos: [selectedDay], key: `row-${rec.id}`, release: true })
+      .catch((err) => toast.error(err?.message || "Failed to approve"));
+  };
+
+  /** How "Approve remaining" would approve a pending row: "schedule" | "raw" | null (left for the admin) */
+  const bulkModeOf = (rw) => {
+    const pick = rw.matches
+      ? (rw.rec.actions?.includes("approve-schedule") && rw.bulkSchedule ? "schedule" : "actual")
+      : dayModel.effPick(rw);
+    if (pick === "hold" || !pick) return null;
+    const sole = pick === "schedule" ? soleShiftOf(rw.rec, dayModel) : null;
+    if (pick === "schedule" && schedulePick(rw.rec).blocked) return null; // BB-168: fully on leave
+    if (pick === "schedule" && !rw.bulkSchedule && !sole) return null; // B&C Pick shift: one at a time
+    // BB-121: a regular punch on a day with several shifts (or none) can't go Scheduled without a pick —
+    // the server would refuse it (SHIFT_REQUIRED / NO_SHIFT_FOR_DAY), so leave it pending.
+    if (pick === "schedule" && rw.rec.segmentType == null && rw.rec.shiftsKnown && (rw.rec.availableShifts || []).length !== 1 && !sole) return null;
+    if (pick === "actual" && rw.rec.noSchedule) return null;
+    return pick === "schedule" ? "schedule" : "raw";
   };
 
   const approveRemaining = async () => {
     if (PAUSED || !dayModel) return;
     const todo = [], skipped = [];
     dayModel.pending.forEach((rw) => {
-      const pick = rw.matches
-        ? (rw.rec.actions?.includes("approve-schedule") && rw.bulkSchedule ? "schedule" : "actual")
-        : dayModel.effPick(rw);
-      if (pick === "hold" || !pick) { skipped.push(rw); return; }
-      if (pick === "schedule" && !rw.bulkSchedule) { skipped.push(rw); return; }
-      if (pick === "actual" && rw.rec.noSchedule) { skipped.push(rw); return; }
-      todo.push({ rw, mode: pick === "schedule" ? "schedule" : "raw" });
+      if (rowSaving(rw.rec)) return; // item 11: its own request is still out — never send a row twice
+      const mode = bulkModeOf(rw);
+      if (!mode) { skipped.push(rw); return; }
+      todo.push({ rw, mode });
     });
     if (!todo.length) { toast.info("Nothing to approve with the current picks"); return; }
+    if (bulkBusy) return;
     setBulkBusy(true);
-    let ok = 0, failed = 0;
-    for (const { rw, mode } of todo) {
-      try {
-        const res = await fetch(`${API}/api/cutoff-periods/${cutoffId}/approvals/${rw.rec.id}`, {
-          method: "PATCH", headers: authJson,
-          body: JSON.stringify({ action: "approve", approvalMode: mode }),
-        });
-        if (!res.ok) throw new Error();
-        ok++;
-      } catch { failed++; }
-    }
+    // item 11: one PATCH per row (each segment can need its own mode), sent in parallel; one reload after
+    const recIds = todo.map(({ rw }) => rw.rec.id);
+    const saveId = beginSave({ isos: [selectedDay], key: "remaining", recIds });
+    const results = await Promise.allSettled(todo.map(({ rw, mode }) =>
+      fetch(`${API}/api/cutoff-periods/${cutoffId}/approvals/${rw.rec.id}`, {
+        method: "PATCH", headers: authJson,
+        body: JSON.stringify({ action: "approve", approvalMode: mode, ...(mode === "schedule" && shiftIdFor(rw.rec, dayModel)) }),
+      }).then((res) => { if (!res.ok) throw new Error(); })));
+    const okTodo = todo.filter((_, i) => results[i].status === "fulfilled");
+    const failedIds = recIds.filter((_, i) => results[i].status === "rejected");
+    const ok = okTodo.length, failed = failedIds.length;
     setApprovedModes((m) => {
       const n = { ...m };
-      todo.forEach(({ rw, mode }) => { n[rw.rec.id] = rw.matches ? "actual" : mode === "schedule" ? "schedule" : "actual"; });
+      okTodo.forEach(({ rw, mode }) => { n[rw.rec.id] = rw.matches ? "actual" : mode === "schedule" ? "schedule" : "actual"; });
       return n;
     });
-    await refreshApprovals(todo[0].rw.rec.id);
-    refreshOTBlocks();
-    facePhotos?.reload?.(); // BB-141: approved punches hide their photos
-    setPicks((p) => { const n = { ...p }; todo.forEach(({ rw }) => delete n[rw.rec.id]); return n; });
+    markRows(failedIds, false);
+    endSave(saveId, recIds);
+    setPicks((p) => { const n = { ...p }; okTodo.forEach(({ rw }) => delete n[rw.rec.id]); return n; });
     setBulkBusy(false);
     const held = skipped.length ? ` · ${skipped.length} left for you to decide` : "";
     if (failed === 0) toast.success(`${ok} approved${held}`);
@@ -1603,7 +1968,7 @@ export default function CutoffReviewCalendar({ cutoffId }) {
   };
 
   const remainingPay = dayModel
-    ? dayModel.pending.reduce((s, rw) => s + (dayModel.effPick(rw) === "hold" ? 0 : dayModel.payOf(rw)), 0)
+    ? dayModel.pending.reduce((s, rw) => s + (bulkModeOf(rw) && !rowSaving(rw.rec) ? dayModel.payOf(rw) : 0), 0) // only what the button approves
     : 0;
 
   // ── Exclude (Calendar page's own dialog; the shared one is skipped) ─────
@@ -1632,22 +1997,19 @@ export default function CutoffReviewCalendar({ cutoffId }) {
     if (!exTarget || !choice) return;
     const note = exNote.trim();
     if (choice.id === "other" && !note) return;
+    if (rowSaving(exTarget.row.rec)) return;
     setExBusy(true);
+    const target = exTarget;
+    const iso = target.iso;
+    const simple = !!(iso && simpleRowOf(dayModels[iso]));
     try {
-      const res = await fetch(`${API}/api/cutoff-periods/${cutoffId}/approvals/${exTarget.row.rec.id}`, {
-        method: "PATCH", headers: authJson,
-        body: JSON.stringify({ action: "exclude", reason: choice.value, notes: note || undefined }),
-      });
-      if (!res.ok) throw new Error();
-      const iso = exTarget.iso;
+      await patchApproval(target.row.rec, { action: "exclude", reason: choice.value, notes: note || undefined },
+        { isos: [iso || isoOfRec(target.row.rec.id)], key: "exclude", release: !simple });
       setExTarget(null);
-      await refreshApprovals(exTarget.row.rec.id);
-      refreshOTBlocks();
-      facePhotos?.reload?.(); // BB-141: approved punches hide their photos
-      setLastAction({ text: `Excluded ${iso ? fmtIsoDay(iso) : exTarget.row.label}`, recId: exTarget.row.rec.id });
-      if (iso && simpleRowOf(dayModels[iso])) advanceFrom(iso);
-    } catch {
-      toast.error("Failed to exclude");
+      setLastAction({ text: `Excluded ${iso ? fmtIsoDay(iso) : target.row.label}`, recId: target.row.rec.id });
+      if (simple) advanceFrom(iso);
+    } catch (err) {
+      toast.error(err?.message || "Failed to exclude");
     } finally {
       setExBusy(false);
     }
@@ -1655,7 +2017,7 @@ export default function CutoffReviewCalendar({ cutoffId }) {
 
   // ── Keyboard: A approve · R no OT · E exclude · U undo/reset · ← → days ──
   const keyRef = useRef(null);
-  keyRef.current = { selectedDay, dayModel, blockByIso, exTarget, busy, isOpenPeriod, lastAction };
+  keyRef.current = { selectedDay, dayModel, blockByIso, exTarget, busy: daySaving(selectedDay), isOpenPeriod, lastAction };
   useEffect(() => {
     const onKey = (e) => {
       const k = keyRef.current;
@@ -1705,12 +2067,13 @@ export default function CutoffReviewCalendar({ cutoffId }) {
     const b = blockByIso[iso];
     if (b) {
       const st = blockStatus(b), h = fmtH(otHoursOf(b));
-      if (st === "approved") return { text: `+${h} OT paid`, cls: "bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300" };
-      if (st === "excluded") return { text: `${h} OT · no OT`, cls: "bg-neutral-100 text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400" };
-      return { text: `+${h} OT?`, cls: "bg-orange-700 text-white dark:bg-orange-600" };
+      // Short labels so they fit a day cell; the full meaning is in the tooltip
+      if (st === "approved") return { text: `${h} OT`, title: `${h} of the day's paid hours approved as OT (already in the total, not added on top)`, cls: "bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300" };
+      if (st === "excluded") return { text: "No OT", title: `${h} over the daily limit, not paid as OT`, cls: "bg-neutral-100 text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400" };
+      return { text: `${h} OT?`, title: `${h} of the day's hours are over the daily limit: decide the OT`, cls: "bg-orange-700 text-white dark:bg-orange-600" };
     }
     if (isDaily && m && m.pending.length > 0 && withOtHoursOf(m) > dailyThr + 0.005) {
-      return { text: `Over ${dailyThr}h`, cls: "border border-orange-300 text-orange-800 dark:border-orange-800 dark:text-orange-300" };
+      return { text: `Over ${dailyThr}h`, title: `Over the ${dailyThr}h daily limit with the current picks`, cls: "border border-orange-300 text-orange-800 dark:border-orange-800 dark:text-orange-300" };
     }
     return null;
   };
@@ -1756,7 +2119,10 @@ export default function CutoffReviewCalendar({ cutoffId }) {
     const w = (a, b) => `${(Math.max(0, Math.min(hi, b) - Math.max(lo, a)) / (hi - lo)) * 100}%`;
     const otH = block ? otHoursOf(block) : 0;
     const otStart = O != null && otH > 0 ? O - otH * H : null;
-    const ticks = Array.from({ length: 5 }, (_, i) => lo + ((hi - lo) * i) / 4);
+    // Labels on whole hours only, each at its real place on the bar (about five at most)
+    const spanH = Math.round((hi - lo) / H);
+    const step  = [1, 2, 3, 4, 6, 8, 12].find((x) => spanH / x <= 5) || 24;
+    const ticks = Array.from({ length: Math.floor(spanH / step) + 1 }, (_, i) => lo + i * step * H);
     return (
       <div className="grid grid-cols-[64px_1fr] gap-x-2 gap-y-1.5 items-center text-[11px] text-neutral-500">
         <span>Scheduled</span>
@@ -1776,8 +2142,13 @@ export default function CutoffReviewCalendar({ cutoffId }) {
           )}
         </div>
         <span />
-        <div className="flex justify-between text-[10px] text-neutral-400">
-          {ticks.map((t) => <span key={t}>{new Date(t).toLocaleTimeString("en-US", { hour: "numeric", hour12: true, timeZone: tz })}</span>)}
+        <div className="relative h-4 text-[10px] text-neutral-400">
+          {ticks.map((t) => (
+            // position computed from the hour; the two ends stay inside the bar
+            <span key={t} className={`absolute whitespace-nowrap ${t === lo ? "" : t === hi ? "-translate-x-full" : "-translate-x-1/2"}`} style={{ left: pct(t) }}>
+              {new Date(t).toLocaleTimeString("en-US", { hour: "numeric", hour12: true, timeZone: tz })}
+            </span>
+          ))}
         </div>
       </div>
     );
@@ -1789,14 +2160,20 @@ export default function CutoffReviewCalendar({ cutoffId }) {
     const block = blockByIso[iso];
     const bst = block ? blockStatus(block) : null;
     // Previews = what each approval would store, unpaid lunch already off (server's own lunch figure)
+    // BB-168: leave on the shift → Scheduled pays the worked part; every shift fully on leave → Raw only
+    const leaveOn = st.onLeave;
+    const blocked = !!row.scheduleBlocked;
     const noOtH  = st.schedH ?? 0;               // No OT  / Approve = Approve Schedule
     const withH  = st.otH ?? noOtH;              // With OT          = Approve Schedule + withOT
     const rawH   = st.actH ?? 0;                 // Raw              = Approve Raw
-    const pay = noOtH;
+    const pay = blocked ? rawH : noOtH;
+    // BB-168: leave for the rest of the shift; the day's Paying counts both, like the calendar cell
+    const leaveRows = partLeavesOf(m);
+    const leaveH = leaveRows.reduce((s, x) => s + (Number(x.rec.payableHours ?? x.rec.hours) || 0), 0);
     // After approval: the stored hours
     const storedH = row.rec.actualHours ?? (Number(row.rec.hours) || 0);
     const paidH = status && status !== "excluded" ? storedH : pay;
-    const inN = inNote(st.inState), outN = outNote(st.outState);
+    const inN = inNote(st.inState), outN = outNoteFor(row.rec, st.outState);
     // Approved: paid times come from the approval (approvedClockIn/Out), paid hours from its actualHours
     // (lunch is off, so they aren't end − start). The real punch stays originalTimeIn/Out → timeIn/Out (st.rawIn/rawOut).
     const approvedSpan = status && status !== "excluded" && row.rec.approvedClockIn && row.rec.approvedClockOut
@@ -1811,11 +2188,14 @@ export default function CutoffReviewCalendar({ cutoffId }) {
     const primary = `${btn} bg-orange-700 hover:bg-orange-800 text-white dark:bg-orange-600 dark:hover:bg-orange-700`;
     const secondary = `${btn} border border-neutral-300 bg-white hover:bg-neutral-50 text-neutral-900 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100 dark:hover:bg-neutral-800`;
     const danger = `${btn} border border-red-200 bg-white text-red-700 hover:bg-red-50 dark:border-red-900 dark:bg-neutral-900 dark:text-red-400`;
-    const dis = PAUSED || busy || !isOpenPeriod;
+    const dis = PAUSED || daySaving(iso) || !isOpenPeriod;
     const tip = PAUSED ? PAUSE_TIP : "";
+    const L = (key, label) => savingLabel(iso, key, label);
     // No shift that day (server sent an empty list): Scheduled is refused; Raw / Edit / Exclude still work
     const noShift = !!row.rec.shiftsKnown && (row.rec.availableShifts || []).length === 0;
-    const disS = dis || noShift;
+    const disS = dis || noShift || blocked;
+    const schedTip = noShift ? NO_SHIFT_MSG : blocked ? SHIFT_ON_LEAVE_MSG : tip;
+    const schedWhat = leaveOn ? "the time worked; the leave pays the rest" : "the full shift";
 
     const facts = (
       <div className="space-y-3 min-w-0">
@@ -1829,7 +2209,7 @@ export default function CutoffReviewCalendar({ cutoffId }) {
             </dd>
             <dt className="text-neutral-400 text-xs pt-0.5">Clocked</dt>
             <dd className="text-right text-xs text-neutral-400 pt-0.5">
-              {fmtTime(st.rawIn, tz)} – {st.rawOut ? fmtTime(st.rawOut, tz) : "no clock-out"} · {fmtH(m.clocked)}
+              {fmtTime(st.rawIn, tz)} – {st.rawOut ? fmtTime(st.rawOut, tz) : "no clock-out"}{row.rec.autoClockOut ? " (auto clock-out)" : ""} · {fmtH(m.clocked)}
             </dd>
           </dl>
         ) : (
@@ -1843,7 +2223,7 @@ export default function CutoffReviewCalendar({ cutoffId }) {
           <dd className="text-right">
             {noOut ? <span className="text-xs text-red-600 dark:text-red-400 font-semibold">no clock-out</span> : (
               <>
-                <strong className={st.outState.kind === "past" ? "text-orange-700 dark:text-orange-400" : ""}>{fmtTime(st.rawOut, tz)}{nextDay ? " (next day)" : ""}</strong> <span className={`text-xs ${outN.tone}`}>· {outN.text}</span>
+                <strong className={row.rec.autoClockOut ? "text-amber-700 dark:text-amber-400" : st.outState.kind === "past" ? "text-orange-700 dark:text-orange-400" : ""}>{fmtTime(st.rawOut, tz)}{nextDay ? " (next day)" : ""}</strong> <span className={`text-xs ${outN.tone}`}>· {outN.text}</span>
                 {st.shiftTz && <span className="block text-[11px] text-neutral-400">{fmtTime(st.rawOut, st.shiftTz)} {zoneCity(st.shiftTz)}</span>}
               </>
             )}
@@ -1851,6 +2231,12 @@ export default function CutoffReviewCalendar({ cutoffId }) {
           <dt className="text-neutral-500">Clocked</dt>
           <dd className="text-right font-bold">{fmtH(m.clocked)}</dd>
         </dl>
+        )}
+        {row.rec.autoClockOut && (
+          <div className="flex items-start gap-2 text-xs">
+            <Chip kind={status ? "neutral" : "grace"}>{autoOutLabel(st.outState)}</Chip>
+            {!status && <span className="text-amber-800 dark:text-amber-300 leading-snug">{autoOutHint(st.rawOut, st.outState, tz)}</span>}
+          </div>
         )}
         {renderFaceStrip(row.rec.timeLogId)}
         {st.outside && (
@@ -1865,25 +2251,25 @@ export default function CutoffReviewCalendar({ cutoffId }) {
           {!status ? (
             <>
               {overThr && (
-                <div className="flex justify-between"><span>With OT</span><strong>{fmtH(withH)} <span className="font-normal text-orange-700 dark:text-orange-400">(+{fmtH(otPrev)} OT)</span></strong></div>
+                <div className="flex justify-between"><span>With OT</span><strong>{fmtH(withH)} <span className="font-normal text-orange-700 dark:text-orange-400">(incl. {fmtH(otPrev)} OT)</span></strong></div>
               )}
               <div>
                 <div className="flex justify-between"><span>{overThr ? "No OT" : "Scheduled"}</span><strong>{fmtH(noOtH)}</strong></div>
-                <p className="text-[11px] text-neutral-500">Full {row.windowText} shift{st.lunchMin > 0 ? `, −${fmtDur(st.lunchMin)} lunch` : ""}</p>
+                <p className="text-[11px] text-neutral-500">{blocked ? "On leave · already paid" : leaveOn ? "The time worked; the leave pays the rest" : `Full ${row.windowText} shift`}{!blocked && st.lunchMin > 0 ? `, −${fmtDur(st.lunchMin)} lunch` : ""}</p>
               </div>
               <div className="text-neutral-500">
-                <div className="flex justify-between"><span>Raw</span><span>{fmtH(rawH)}{isDaily && rawH > dailyThr + 0.005 ? ` (+${fmtH(rawH - dailyThr)} OT)` : ""}</span></div>
+                <div className="flex justify-between"><span>Raw</span><span>{fmtH(rawH)}{isDaily && rawH > dailyThr + 0.005 ? ` (incl. ${fmtH(rawH - dailyThr)} OT)` : ""}</span></div>
                 {st.actOutIso && (
                   <p className="text-[11px]">
                     {fmtTime(st.actInIso, tz)} → {fmtTime(st.actOutIso, tz)}
-                    {st.outState.kind === "leftEarly" ? (st.earlyOutSnapped ? ` (left ${fmtDur(st.outState.mins)} early, within the ${earlyClockOutGraceMinutes ?? 20}-min grace)` : ` (left ${fmtDur(st.outState.mins)} early, beyond the ${earlyClockOutGraceMinutes ?? 20}-min grace)`) : ""}
+                    {st.outState.kind === "autoOut" ? " (auto clock-out)" : st.outState.kind === "leftEarly" ? (st.earlyOutSnapped ? ` (left ${fmtDur(st.outState.mins)} early, within the ${earlyClockOutGraceMinutes ?? 20}-min grace)` : ` (left ${fmtDur(st.outState.mins)} early, beyond the ${earlyClockOutGraceMinutes ?? 20}-min grace)`) : ""}
                     {st.lunchMin > 0 ? `, −${fmtDur(st.lunchMin)} lunch` : ""}
                   </p>
                 )}
               </div>
             </>
           ) : (
-            <div className="flex justify-between"><span>Regular</span><strong>{status === "excluded" ? "0h" : fmtH(paidH)}</strong></div>
+            <div className="flex justify-between"><span>Regular</span><strong>{status === "excluded" ? "0h" : fmtH(block && bst === "approved" ? Math.max(0, paidH - otHoursOf(block)) : paidH)}</strong></div>
           )}
           {status && block ? (
             <div className="flex justify-between">
@@ -1893,14 +2279,19 @@ export default function CutoffReviewCalendar({ cutoffId }) {
               </strong>
             </div>
           ) : null}
+          {leaveH > 0 && (
+            <div className="flex justify-between text-blue-700 dark:text-blue-300">
+              <span>{leaveRows[0].rec.leaveInfo?.type || "Leave"}</span><span>{fmtH(leaveH)}</span>
+            </div>
+          )}
           <div className="flex justify-between pt-1 border-t border-dashed border-neutral-200 dark:border-neutral-700">
             <span className="font-semibold">Paying</span>
             <strong className="text-base">
-              {status === "excluded" ? "0h"
-                : !status ? (overThr ? `${fmtH(withH)} with OT` : fmtH(noOtH))
-                : block && bst === "approved" ? `${fmtH(paidH)} · ${fmtH(otHoursOf(block))} OT`
-                : block && bst === "pending" ? `${fmtH(paidH)} · ${fmtH(otHoursOf(block))} OT?`
-                : fmtH(paidH)}
+              {status === "excluded" ? fmtH(leaveH)
+                : !status ? (overThr ? `${fmtH(withH + leaveH)} with OT` : fmtH(pay + leaveH))
+                : block && bst === "approved" ? `${fmtH(paidH + leaveH)} (incl. ${fmtH(otHoursOf(block))} OT)`
+                : block && bst === "pending" ? `${fmtH(paidH + leaveH)} (incl. ${fmtH(otHoursOf(block))} OT?)`
+                : fmtH(paidH + leaveH)}
             </strong>
           </div>
         </div>
@@ -1913,15 +2304,15 @@ export default function CutoffReviewCalendar({ cutoffId }) {
     } else if (!status && noOut) {
       actions = (
         <div className="space-y-2">
-          <p className="text-xs text-neutral-500">No clock-out. Fix the punch, or pay to the shift end.</p>
+          <p className="text-xs text-neutral-500">{leaveOn || blocked ? "No clock-out. Fix the punch first: the leave pays the time not worked." : "No clock-out. Fix the punch, or pay to the shift end."}</p>
           <div className="flex flex-wrap gap-2">
-            <button type="button" className={secondary} disabled={dis} title={tip} onClick={() => setShowDetail(true)}>Pay to shift end…</button>
+            {!leaveOn && !blocked && <button type="button" className={secondary} disabled={dis} title={tip} onClick={() => setShowDetail(true)}>Pay to shift end…</button>}
             {canExclude && <button type="button" className={danger} disabled={dis} title={tip} onClick={() => openExclude(row)}>Exclude</button>}
           </div>
         </div>
       );
     } else if (!status) {
-      const canRaw = row.rec.actions?.includes("approve-raw") && Math.abs(rawH - (overThr ? withH : noOtH)) > 0.005;
+      const canRaw = row.rec.actions?.includes("approve-raw") && (blocked || Math.abs(rawH - (overThr ? withH : noOtH)) > 0.005);
       actions = (
         <div className="space-y-2">
           {noShift && <p className="text-xs text-amber-700 dark:text-amber-400">{NO_SHIFT_MSG}</p>}
@@ -1931,16 +2322,16 @@ export default function CutoffReviewCalendar({ cutoffId }) {
           <div className="flex flex-wrap gap-2">
             {overThr ? (
               <>
-                <button type="button" className={`${primary} flex-1`} disabled={disS} title={noShift ? NO_SHIFT_MSG : tip || "Approve Schedule: the full shift plus the time after the shift end"} onClick={() => decideDay(iso, row, "ot")}>
-                  Approve with OT · {fmtH(withH)} (+{fmtH(otPrev)} OT)
+                <button type="button" className={`${primary} flex-1`} disabled={disS} title={schedTip || `Approve Schedule: ${leaveOn ? "the time worked" : "the full shift"} plus the time after the shift end`} onClick={() => decideDay(iso, row, "ot")}>
+                  {L("ot", <>Approve with OT · {fmtH(withH)} (incl. {fmtH(otPrev)} OT)</>)}
                 </button>
-                <button type="button" className={`${secondary} flex-1`} disabled={disS} title={noShift ? NO_SHIFT_MSG : tip || "Approve Schedule: the full shift"} onClick={() => decideDay(iso, row, "reg")}>
-                  No OT · {fmtH(noOtH)}
+                <button type="button" className={`${secondary} flex-1`} disabled={disS} title={schedTip || `Approve Schedule: ${schedWhat}`} onClick={() => decideDay(iso, row, "reg")}>
+                  {L("reg", <>No OT · {fmtH(noOtH)}</>)}
                 </button>
               </>
             ) : (
-              <button type="button" className={`${primary} flex-1`} disabled={disS} title={noShift ? NO_SHIFT_MSG : tip || "Approve Schedule: the full shift"} onClick={() => decideDay(iso, row, "approve")}>
-                Approve · {fmtH(noOtH)}
+              <button type="button" className={`${primary} flex-1`} disabled={disS} title={schedTip || `Approve Schedule: ${schedWhat}`} onClick={() => decideDay(iso, row, "approve")}>
+                {L("approve", blocked ? <>On leave</> : <>Approve · {fmtH(noOtH)}</>)}
               </button>
             )}
             {canExclude && <button type="button" className={danger} disabled={dis} title={tip} onClick={() => openExclude(row)}>Exclude</button>}
@@ -1948,7 +2339,13 @@ export default function CutoffReviewCalendar({ cutoffId }) {
           {canRaw && (
             <button type="button" disabled={dis} title={tip || "Approve Raw: pays from the real clock-in to the real clock-out"} onClick={() => decideDay(iso, row, "raw")}
               className="h-8 px-3 rounded-md border border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:border-orange-300 disabled:opacity-40 disabled:cursor-not-allowed dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-300">
-              Raw · {fmtH(rawH)}{isDaily && rawH > dailyThr + 0.005 ? ` (+${fmtH(rawH - dailyThr)} OT)` : ""}
+              {L("raw", <>Raw · {fmtH(rawH)}{isDaily && rawH > dailyThr + 0.005 ? ` (incl. ${fmtH(rawH - dailyThr)} OT)` : ""}</>)}
+            </button>
+          )}
+          {row.rec.actions?.includes("edit") && (
+            <button type="button" disabled={dis} title={tip || "Approve with corrected times (a reason is required)"} onClick={() => openEdit(row.rec)}
+              className={`${canRaw ? "ml-2 " : ""}h-8 px-3 rounded-md border border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:border-orange-300 disabled:opacity-40 disabled:cursor-not-allowed dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-300`}>
+              Edit…
             </button>
           )}
         </div>
@@ -1956,7 +2353,7 @@ export default function CutoffReviewCalendar({ cutoffId }) {
     } else {
       const ml = modeLabel(row.rec);
       const doneText = status === "excluded" ? "✕ Excluded · paying 0h"
-        : block && bst === "approved" ? `✓ Approved${ml ? ` · ${ml}` : ""} · ${fmtH(paidH)} + ${fmtH(otHoursOf(block))} OT`
+        : block && bst === "approved" ? `✓ Approved${ml ? ` · ${ml}` : ""} · ${fmtH(paidH)} (incl. ${fmtH(otHoursOf(block))} OT)`
         : block && bst === "excluded" ? `✓ Approved${ml ? ` · ${ml}` : ""}, no OT · ${fmtH(paidH)}`
         : `✓ Approved${ml ? ` · ${ml}` : ""} · ${fmtH(paidH)}`;
       const next = nextReviewAfter(iso);
@@ -1964,16 +2361,19 @@ export default function CutoffReviewCalendar({ cutoffId }) {
         <div className="space-y-2">
           {block && bst === "pending" && status !== "excluded" && (
             <div className="flex flex-wrap gap-2">
-              <button type="button" className={`${primary} flex-1`} disabled={dis} title={tip} onClick={() => decideBlock(iso, block, "approve")}>Approve OT · {fmtH(otHoursOf(block))}</button>
-              <button type="button" className={`${secondary} flex-1`} disabled={dis} title={tip} onClick={() => decideBlock(iso, block, "exclude")}>No OT</button>
+              <button type="button" className={`${primary} flex-1`} disabled={dis} title={tip} onClick={() => decideBlock(iso, block, "approve")}>{L("ot-approve", <>Approve OT · {fmtH(otHoursOf(block))}</>)}</button>
+              <button type="button" className={`${secondary} flex-1`} disabled={dis} title={tip} onClick={() => decideBlock(iso, block, "exclude")}>{L("ot-exclude", "No OT")}</button>
             </div>
           )}
-          <div className={`flex items-center h-10 px-3 rounded-lg text-sm font-semibold ${
+          <div title={row.rec.approvalMode === "edit" && row.rec.approvalNotes ? `Reason: ${row.rec.approvalNotes}` : undefined} className={`flex items-center h-10 px-3 rounded-lg text-sm font-semibold ${
             status === "excluded" ? "bg-neutral-100 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300" : "bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300"
           }`}>{doneText}</div>
           {/* Reset + Next always share one row, half and half */}
           <div className="flex gap-2">
-            <button type="button" className={`${secondary} flex-1 min-w-0 px-2`} disabled={dis || row.rec.isApproving} title={tip || "Back to pending"} onClick={() => resetDay(row)}>Reset</button>
+            <button type="button" className={`${secondary} flex-1 min-w-0 px-2`} disabled={dis || row.rec.isApproving} title={tip || "Back to pending"} onClick={() => resetDay(row)}>{L("reset", "Reset")}</button>
+            {block && bst !== "pending" && status !== "excluded" && (
+              <button type="button" className={`${secondary} flex-1 min-w-0 px-2`} disabled={dis} title={tip || "Put the OT decision back to pending"} onClick={() => resetBlock(iso, block)}>{L("ot-reset", "Reset OT")}</button>
+            )}
             {next && <button type="button" className={`${primary} flex-1 min-w-0 px-2`} title={`Next day to review: ${fmtIsoDay(next)}`} onClick={() => { setShowDetail(false); setSelectedDay(next); }}>Next ›</button>}
           </div>
         </div>
@@ -2027,6 +2427,11 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                 return (
                   <dl className="grid grid-cols-[5.5rem_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs">
                     {range && (<><dt className="text-neutral-500">Request</dt><dd className="text-neutral-800 dark:text-neutral-200">{range}</dd></>)}
+                    {rec.partOfDay && (<><dt className="text-neutral-500">Covers</dt><dd className="text-neutral-800 dark:text-neutral-200">
+                      {partOfDayBlocks(rec.partOfDay).length > 0
+                        ? partOfDayBlocks(rec.partOfDay).map((b, bi) => <span key={bi} className="block">{b}</span>)
+                        : "The rest of the shift"}
+                    </dd></>)}
                     <dt className="text-neutral-500">Status</dt>
                     <dd className="text-neutral-800 dark:text-neutral-200 capitalize">{L.status || "approved"}{L.status === "approved" || !L.status ? ` · ${payNote}` : ""}</dd>
                     {(L.paidHours != null || L.unpaidHours != null) && (
@@ -2073,7 +2478,9 @@ export default function CutoffReviewCalendar({ cutoffId }) {
         const excluded = st === "excluded";
         const needsDecision = !st && !rec.isFixedHours && !row.matches;
         const pick = dayModel.effPick(row);
-        const paidSchedule = st && !row.matches && row.hours.schedule != null ? paidMode(row) === "schedule" : null;
+        // BB-121: approved with Edit — show the edited times and hours, not the Schedule / Actual choice
+        const isEdit = !!st && !excluded && rec.approvalMode === "edit";
+        const paidSchedule = !isEdit && st && !row.matches && row.hours.schedule != null ? paidMode(row) === "schedule" : null;
         const statusText = rec.isFixedHours ? "Fixed hours" : excluded ? "Excluded" : st ? "Approved" : needsDecision ? "Needs a decision" : "Pending";
         const statusTone = needsDecision ? "text-orange-700 dark:text-orange-400" : st === "approved" || st === "resolved" ? "text-green-700 dark:text-green-400" : "text-neutral-500";
         return (
@@ -2084,7 +2491,42 @@ export default function CutoffReviewCalendar({ cutoffId }) {
             </div>
             <dl className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs">
               <dt className="text-neutral-500">Window</dt>
-              <dd className={excluded ? EXCLUDED_TEXT : "text-neutral-800 dark:text-neutral-200"}>{row.windowText}</dd>
+              <dd className={excluded ? EXCLUDED_TEXT : "text-neutral-800 dark:text-neutral-200"}>
+                {(() => {
+                  // BB-121: B&C rows have no schedule of their own ("—"). Show, pending or decided:
+                  //   1. the shift it was approved against (Scheduled with a pick);
+                  //   2. else the best-match shift (Raw's grace is measured against it);
+                  //   3. else "No schedule".
+                  if (row.kind !== "punch" || row.windowText !== "—") return row.windowText;
+                  const picked = rec.approvedShift ? shiftWindowFor(rec.approvedShift, rec.rawTimeIn, tz) : null;
+                  if (picked) {
+                    return (
+                      <span>
+                        {picked.text}{rec.approvedShift.shiftName ? ` · ${rec.approvedShift.shiftName}` : ""}
+                        {picked.zoneText && <span className="block text-[11px] text-neutral-400">{picked.zoneText}</span>}
+                      </span>
+                    );
+                  }
+                  const likely = rec.suggestedWindow;
+                  if (likely) {
+                    return (
+                      <span className="text-neutral-400" title={st ? "The shift the punch overlaps most; Raw's grace is measured against it" : "The shift the punch overlaps most, until a shift is picked"}>
+                        {likely.text} · best match
+                        {likely.zoneText && <span className="block text-[11px]">{likely.zoneText}</span>}
+                      </span>
+                    );
+                  }
+                  // No shift that day: the fix is in the schedule, not here (new tab keeps this review open)
+                  return (
+                    <span className="text-neutral-400">
+                      No schedule ·{" "}
+                      <a href="/dashboard/company/schedules" target="_blank" rel="noopener noreferrer" className="text-neutral-600 hover:underline dark:text-neutral-300">
+                        Open schedule
+                      </a>
+                    </span>
+                  );
+                })()}
+              </dd>
               <dt className="text-neutral-500">Punches</dt>
               <dd className={excluded ? EXCLUDED_TEXT : "text-neutral-800 dark:text-neutral-200"}>
                 {row.kind === "segment" && row.missed ? <span className="text-neutral-400">nothing on the clock</span>
@@ -2096,6 +2538,11 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                         : row.outState?.kind === "past" && !excluded ? <strong className="text-orange-700 dark:text-orange-400" title="Past the window: possible OT">{fmtTime(row.actOut, tz)}</strong>
                         : fmtTime(row.actOut, tz)}
                     </>
+                  ) : isEdit && rec.approvedClockIn && rec.approvedClockOut ? (
+                    <>
+                      <strong title={rec.approvalNotes ? `Reason: ${rec.approvalNotes}` : undefined}>{fmtTime(rec.approvedClockIn, tz)} → {fmtTime(rec.approvedClockOut, tz)}</strong>
+                      <span className="block text-[11px] text-neutral-400">Clocked {row.actInText} → {row.actOutText}{rec.autoClockOut ? " (auto clock-out)" : ""}</span>
+                    </>
                   ) : (
                     <>
                       <ClockInText state={row.inState} text={row.actInText} muted={excluded} fallbackBold />
@@ -2104,23 +2551,27 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                         ? <strong className="text-red-600 dark:text-red-400">{row.actOutText}</strong>
                         : !excluded && row.outState?.kind === "past"
                         ? <strong className="text-orange-700 dark:text-orange-400" title="Past the shift end: possible OT">{row.actOutText}</strong>
+                        : !excluded && rec.autoClockOut
+                        ? <strong className="text-amber-700 dark:text-amber-400">{row.actOutText}</strong>
                         : row.actOutText}
+                      {!excluded && rec.autoClockOut && <span className={`text-xs ${AUTO_OUT_NOTE.tone}`}> · auto clock-out</span>}
                     </>
                   )}
               </dd>
             </dl>
-            {!excluded && (row.chips.length > 0 || row.lunchMin > 0 || rec.timeLogId) && (
+            {!excluded && (row.chips.length > 0 || row.lunchMin > 0 || rec.timeLogId || rec.autoClockOut) && (
               <div className="flex flex-wrap items-center gap-1">
-                {row.chips.map((c, ci) => <Chip key={ci} kind={c.kind}>{c.label}</Chip>)}
+                {rec.autoClockOut && !row.chips.some((c) => c.auto) && <Chip kind={st ? "neutral" : "grace"}>Auto clock-out</Chip>}
+                {row.chips.map((c, ci) => <Chip key={ci} kind={c.auto ? (st ? "neutral" : "grace") : c.kind}>{c.label}</Chip>)}
                 {row.lunchMin > 0 && <Chip kind="neutral">Lunch {fmtDur(row.lunchMin)}</Chip>}
                 {rec.timeLogId && <FacePhotoIcons timeLogId={rec.timeLogId} />}
               </div>
             )}
-            {rec.isApproving ? <p className="text-xs text-neutral-500">Saving…</p>
+            {rowSaving(rec) ? <Loader2 className="w-3.5 h-3.5 animate-spin text-neutral-400" aria-label="Saving" />
               : rec.isFixedHours ? <p className="text-xs text-neutral-500">Not paid · covered by fixed hours</p>
               : excluded ? null
               : row.matches || (st && paidSchedule == null) ? (
-                <p className="text-xs"><strong className="text-sm">{fmtH(st ? (rec.actualHours ?? rec.hours) : (row.hours.schedule ?? row.hours.actual))}</strong> <span className="text-neutral-500">· {row.matches ? row.matchText : "approved"}</span></p>
+                <p className="text-xs"><strong className="text-sm">{fmtH(st ? (rec.actualHours ?? rec.hours) : (row.hours.schedule ?? row.hours.actual))}</strong> <span className="text-neutral-500">· {isEdit ? "Edit" : row.matches ? row.matchText : "approved"}</span></p>
               ) : (
                 <div className="space-y-1">
                   <div className="flex flex-wrap rounded-lg bg-neutral-100 dark:bg-neutral-800 p-0.5 gap-0.5">
@@ -2134,22 +2585,32 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                         onSelect={() => choose(rec.id, o)}
                       />
                     ))}
+                    {/* BB-168: the leave already pays this shift, so Schedule can't be picked */}
+                    {!st && row.scheduleBlocked && !row.options.includes("schedule") && (
+                      <PayOption label="Schedule · On leave" hours={null} selected={false} disabled />
+                    )}
+                    {/* Edit: opens the Edit dialog (times + reason); not a pick, so bulk never includes it */}
+                    {!st && rec.actions?.includes("edit") && (
+                      <PayOption label="Edit…" hours={null} selected={false} disabled={!isOpenPeriod || PAUSED || rowSaving(rec)} onSelect={() => openEdit(rec)} />
+                    )}
                   </div>
+                  {!st && row.likelyText && <p className="text-[11px] text-neutral-500">{row.likelyText}</p>}
                   {!st && row.helper[pick] && <p className="text-[11px] text-neutral-500">{row.helper[pick]}</p>}
+                  {!st && row.autoNote && <p className="text-[11px] text-amber-800 dark:text-amber-300">{row.autoNote}</p>}
                 </div>
               )}
             {!rec.isApproving && !rec.isFixedHours && isOpenPeriod && (
               st ? (
                 <div className="flex items-center justify-between">
-                  <span className={`text-xs font-semibold ${excluded ? "text-neutral-500" : "text-green-700 dark:text-green-400"}`}>{excluded ? "Excluded" : `✓ Approved${modeLabel(rec) ? ` · ${modeLabel(rec)}` : ""}`}</span>
-                  <TextLink disabled={PAUSED} title={PAUSED ? PAUSE_TIP : ""} onClick={() => doReset(rec.id)}>Reset to pending</TextLink>
+                  <span title={rec.approvalMode === "edit" && rec.approvalNotes ? `Reason: ${rec.approvalNotes}` : undefined} className={`text-xs font-semibold ${excluded ? "text-neutral-500" : "text-green-700 dark:text-green-400"}`}>{excluded ? "Excluded" : `✓ Approved${modeLabel(rec) ? ` · ${modeLabel(rec)}` : ""}`}</span>
+                  <TextLink disabled={PAUSED || rowSaving(rec)} title={PAUSED ? PAUSE_TIP : ""} onClick={() => resetRec(rec.id, `row-${rec.id}`, { release: true })}>Reset to pending</TextLink>
                 </div>
               ) : (
                 <div className="flex gap-2">
                   <button
                     type="button"
                     onClick={PAUSED ? undefined : () => approveOne(row)}
-                    disabled={PAUSED || (!row.matches && pick === "hold")}
+                    disabled={PAUSED || rowSaving(rec) || (!row.matches && pick === "hold")}
                     title={PAUSED ? PAUSE_TIP : !row.matches && pick === "hold" ? "Fix the punch first, or choose Schedule" : ""}
                     className="flex-1 h-8 rounded-md border border-green-300 bg-white text-xs font-semibold text-green-700 hover:bg-green-50 disabled:opacity-40 disabled:cursor-not-allowed dark:border-green-800 dark:bg-neutral-900 dark:text-green-400"
                   >
@@ -2159,7 +2620,7 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                     <button
                       type="button"
                       onClick={PAUSED ? undefined : () => openExclude(row, row.earlyRegular ? "early_regular" : null)}
-                      disabled={PAUSED}
+                      disabled={PAUSED || rowSaving(rec)}
                       title={PAUSED ? PAUSE_TIP : "Exclude"}
                       className="h-8 px-3 rounded-md border border-red-200 bg-white text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed dark:border-red-900 dark:bg-neutral-900 dark:text-red-400"
                     >
@@ -2221,13 +2682,64 @@ export default function CutoffReviewCalendar({ cutoffId }) {
       {renderDetailCards()}
       {isOpenPeriod && dayModel.pending.length > 0 && (
         <div className={`flex gap-3 px-3 py-2.5 border-t border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900/50 ${compact ? "flex-col items-stretch" : "items-center justify-between flex-wrap"}`}>
-          <p className="text-xs text-neutral-500">Pick how to pay each flagged row, then approve. Undecided rows stay pending.</p>
+          <p className="text-xs text-neutral-500">
+            Pick how to pay each flagged row, then approve. Undecided rows stay pending.
+            {(() => {
+              // count punches, not rows: one Driver/Aide punch is up to 3 segment rows
+              const n = new Set(dayModel.pending.filter((rw) => rw.rec.autoClockOut && bulkModeOf(rw)).map((rw) => rw.rec.timeLogId || rw.rec.id)).size;
+              return n > 0 ? <span className="text-amber-700 dark:text-amber-400 font-semibold"> · {n} auto clock-out{n === 1 ? "" : "s"} included</span> : null;
+            })()}
+          </p>
           <Button size="sm" onClick={PAUSED ? undefined : approveRemaining} disabled={PAUSED || bulkBusy} title={PAUSED ? PAUSE_TIP : ""} className="bg-orange-700 hover:bg-orange-800 text-white gap-1.5 dark:bg-orange-600">
             {bulkBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
             Approve remaining · pay {fmtH(remainingPay)}
           </Button>
         </div>
       )}
+      {/* BB-121: the day's OT decision on multi-punch days (the one-punch layout has its own).
+          The daily block is built from approved hours, so it only exists once every punch is decided.
+          Cutoff-basis companies decide OT per period from the header — blockByIso is empty for them. */}
+      {(() => {
+        const block = blockByIso[selectedDay];
+        if (!block || simpleRowOf(dayModel) || dayModel.pending.length > 0) return null;
+        const bst = blockStatus(block);
+        const paidH = dayModel.approvedH;
+        const btn = "h-9 px-3 rounded-lg text-sm font-semibold disabled:opacity-40 disabled:cursor-not-allowed";
+        const dis = PAUSED || daySaving(selectedDay) || !isOpenPeriod;
+        const tip = PAUSED ? PAUSE_TIP : !isOpenPeriod ? "This period is closed" : "";
+        const L = (key, label) => savingLabel(selectedDay, key, label);
+        return (
+          <div className="px-3 py-2.5 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
+            {bst === "pending" ? (
+              <>
+                <p className="text-xs text-neutral-500">Over the daily limit by {fmtH(otHoursOf(block))}. Decide the overtime for this day.</p>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" disabled={dis} title={tip} onClick={() => decideBlock(selectedDay, block, "approve")}
+                    className={`${btn} flex-1 bg-orange-700 hover:bg-orange-800 text-white dark:bg-orange-600 dark:hover:bg-orange-700`}>
+                    {L("ot-approve", <>Approve OT · {fmtH(otHoursOf(block))}</>)}
+                  </button>
+                  <button type="button" disabled={dis} title={tip} onClick={() => decideBlock(selectedDay, block, "exclude")}
+                    className={`${btn} flex-1 border border-neutral-300 bg-white hover:bg-neutral-50 text-neutral-900 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100 dark:hover:bg-neutral-800`}>
+                    {L("ot-exclude", "No OT")}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-sm font-semibold text-green-800 dark:text-green-300">
+                  {bst === "approved" ? `✓ Approved · ${fmtH(paidH)} (incl. ${fmtH(otHoursOf(block))} OT)` : `✓ Approved, no OT · ${fmtH(paidH)}`}
+                </p>
+                {isOpenPeriod && (
+                  <button type="button" disabled={dis} title={tip || "Put the OT decision back to pending"} onClick={() => resetBlock(selectedDay, block)}
+                    className={`${btn} border border-neutral-300 bg-white hover:bg-neutral-50 text-neutral-900 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100 dark:hover:bg-neutral-800`}>
+                    {L("ot-reset", "Reset OT")}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 
@@ -2260,6 +2772,10 @@ export default function CutoffReviewCalendar({ cutoffId }) {
               <div className="mt-0.5 leading-snug">
                 <p className="text-xs text-neutral-500">Scheduled {row.label}</p>
                 <p className="text-sm font-semibold text-neutral-800 dark:text-neutral-200">{row.windowText}</p>
+                {/* BB-168: worked part + leave for the rest; the day total counts both */}
+                {partLeavesOf(dayModel).map((x) => (
+                  <p key={x.key} className="text-xs text-blue-700 dark:text-blue-300">{partLeaveLine(x)}</p>
+                ))}
                 {/* The shift was entered in another zone: show it as entered (the page itself is in the company zone) */}
                 {row.staff?.shiftTz && (
                   <p className="text-[11px] text-neutral-400" title={`This shift was set up in ${zoneCity(row.staff.shiftTz)} time. Times on this page are in the company's time zone.`}>
@@ -2287,9 +2803,12 @@ export default function CutoffReviewCalendar({ cutoffId }) {
             <button type="button" aria-label="Dismiss" className="text-neutral-400 hover:text-neutral-700" onClick={() => setLastAction(null)}><X className="w-3 h-3" /></button>
           </div>
         )}
-        {busy && <p className="text-xs text-neutral-500 inline-flex items-center gap-1.5"><Loader2 className="w-3 h-3 animate-spin" /> Saving…</p>}
+        {daySaving(selectedDay) && !saves.some((x) => x.isos.includes(selectedDay) && (OWN_SPINNER_KEYS.has(x.key) || String(x.key).startsWith("row-"))) && <Loader2 className="w-3.5 h-3.5 animate-spin text-neutral-400" aria-label="Saving" />}
+        {hlByIso[selectedDay] && dayModel.rows.length > 0 && (
+          <p className="text-xs text-blue-700 dark:text-blue-300">{hlText(hlByIso[selectedDay], true)}</p>
+        )}
         {row ? renderSimpleDay(selectedDay, dayModel, row, compact) : dayModel.rows.length === 0 ? (
-          <p className="text-sm text-neutral-500">{day.status === "off" ? (selectedDay > todayIso ? "Upcoming · nothing yet" : "Day off · no punches") : DAY_NOTE[day.status]}</p>
+          <p className={`text-sm ${hlByIso[selectedDay] ? "text-blue-700 dark:text-blue-300" : "text-neutral-500"}`}>{hlByIso[selectedDay] ? hlText(hlByIso[selectedDay], false) : absentByIso[selectedDay] ? absentText(absentByIso[selectedDay]) : day.status === "off" ? (selectedDay > todayIso ? "Upcoming · nothing yet" : "Day off · no punches") : DAY_NOTE[day.status]}</p>
         ) : null}
         {(!row && dayModel.rows.length > 0) || (row && showDetail) ? renderDetail(placement === "side") : null}
         {!row && dayModel.rows.length > 0 && (isBNC || emp?.fixedHours || dayModel.driver) && (
@@ -2299,8 +2818,36 @@ export default function CutoffReviewCalendar({ cutoffId }) {
               : "B&C: Schedule opens the shift picker; the one-click layout comes next."}
           </p>
         )}
+        {(dayModel.rows.length > 0 || row) && (
+          <div className="pt-1 text-right">
+            <button
+              type="button"
+              onClick={reportProblem}
+              className="text-[11px] text-neutral-400 hover:text-neutral-700 hover:underline dark:hover:text-neutral-200"
+              title="Something on this day looks wrong? Send it to the BizBuddy team."
+            >
+              Report a problem
+            </button>
+          </div>
+        )}
       </div>
     );
+  };
+
+  // BB-121: "Report a problem" → the Send Feedback panel, pre-filled with what the page shows for
+  // this day, so the team can find the exact records. Feedback goes to BizBuddy, not the company.
+  const reportProblem = () => {
+    if (!dayModel || !selectedDay) return;
+    const rows = dayModel.rows
+      .filter((r) => r.kind === "segment" || r.kind === "punch")
+      .map((r) => ({
+        timeLogId: r.rec?.timeLogId,
+        approvalId: r.rec?.id,
+        hours: dayModel.payOf(r),
+        status: r.rec?.localStatus,
+        label: r.kind === "segment" ? (SEGMENT_LABELS[r.rec?.segmentType] || "Segment") : r.label,
+      }));
+    openFeedback({ ...buildCutoffReport({ cutoffId, empName: emp?.name, dateLabel: fmtIsoDay(selectedDay), rows }), attachScreenshot: true });
   };
 
   const pickDay = (iso) => {
@@ -2328,6 +2875,7 @@ export default function CutoffReviewCalendar({ cutoffId }) {
             return s + (b && blockStatus(b) === "approved" ? otHoursOf(b) : 0);
           }, 0);
           const allAhead = inPeriod.length > 0 && inPeriod.every((iso) => iso > todayIso);
+          const wkSaving = inPeriod.some((iso) => daySaving(iso));
           const expand = openIn === "inline" && view === "calendar" && selectedDay && week.includes(selectedDay);
           return (
             <div key={wi} className="grid grid-cols-[repeat(7,minmax(0,1fr))_4.75rem] gap-1">
@@ -2346,13 +2894,17 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                 const sel = selectedDay === iso;
                 const noData = d.status === "off";
                 const row = simpleRowOf(m);
-                const ot = otChipFor(iso, m);
+                const savingDay = daySaving(iso);
+                const ot = savingDay ? null : otChipFor(iso, m);
+                const autoOut = !!m?.rows?.some((rw) => rw.rec?.autoClockOut);
+                const hl = hlByIso[iso];
+                const absent = hl ? null : absentByIso[iso];
                 // Decided days carry their paid value (the big number) — no clocked hours or flags then
                 const sub = d.status === "approved" ? "Approved"
                   : d.status === "excluded" ? "Excluded · not paid"
                   : row
-                  ? (row.staff.inState.kind === "late" ? `late ${fmtDur(row.staff.inState.mins)}` : row.staff.outState.kind === "noOut" ? "no clock-out" : `${fmtH(m.clocked)} clocked`)
-                  : m && m.clocked > 0 ? `${fmtH(m.clocked)} clocked` : noData ? (iso > todayIso ? "Upcoming" : "Day off") : DAY_NOTE[d.status] || "";
+                  ? (row.staff.inState.kind === "late" ? `late ${fmtDur(row.staff.inState.mins)}` : row.staff.outState.kind === "noOut" ? "no clock-out" : partLeavesOf(m).length ? `${fmtH(m.clocked)} + leave` : `${fmtH(m.clocked)} clocked`)
+                  : m && m.clocked > 0 ? `${fmtH(m.clocked)} clocked` : noData ? (hl ? "Holiday Leave" : absent ? "Absent" : iso > todayIso ? "Upcoming" : "Day off") : DAY_NOTE[d.status] || "";
                 const tone = sel
                   ? "border-2 border-orange-600 bg-orange-50 ring-2 ring-orange-100 dark:bg-orange-950/30 dark:ring-orange-950"
                   : noData ? "border border-neutral-100 bg-neutral-50 dark:border-neutral-800 dark:bg-neutral-900/40"
@@ -2376,21 +2928,34 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                         <span className={`w-2 h-2 rounded-full ${STATUS_DOT[d.status] || "hidden"}`} />
                       </span>
                     </span>
-                    {!noData && m && (
+                    {!noData && m && savingDay ? (
+                      <Loader2 className="w-4 h-4 my-1 animate-spin text-neutral-400" aria-label="Saving" />
+                    ) : !noData && m && (
                       <span className={`text-base font-bold leading-tight ${
                         d.status === "approved" ? "text-green-800 dark:text-green-300" : d.status === "excluded" ? "text-neutral-400 line-through" : "text-neutral-900 dark:text-neutral-100"
                       }`}>{fmtH(m.paying)}</span>
                     )}
                     <span className="text-[11px] text-neutral-500 leading-snug truncate" title={sub}>{sub}</span>
-                    {ot && <span className={`self-start mt-auto px-1.5 py-px rounded text-[10px] leading-tight font-bold whitespace-nowrap ${ot.cls}`}>{ot.text}</span>}
-                    {!ot && d.training && <span className="self-start mt-auto text-[10px] font-semibold text-amber-700 dark:text-amber-400">Training</span>}
+                    {(ot || autoOut || absent || hl) && (
+                      <span className="mt-auto flex flex-wrap gap-0.5 max-w-full">
+                        {hl && <HLChip g={hl} punched={!noData} />}
+                        {absent && <span title={absentText(absent)} className="max-w-full truncate px-1.5 py-px rounded border border-red-200 text-[10px] leading-tight font-bold whitespace-nowrap text-red-700 dark:border-red-900 dark:text-red-400">Absent −{fmtH(absent.deductedHours)}</span>}
+                        {autoOut && <span title="The system closed a punch at the shift end: the employee didn't clock out" className="max-w-full truncate px-1.5 py-px rounded border border-amber-300 text-[10px] leading-tight font-bold whitespace-nowrap text-amber-800 dark:border-amber-800 dark:text-amber-300">Auto out</span>}
+                        {ot && <span title={ot.title} className={`max-w-full truncate px-1.5 py-px rounded text-[10px] leading-tight font-bold whitespace-nowrap ${ot.cls}`}>{ot.text}</span>}
+                      </span>
+                    )}
+                    {!ot && !autoOut && !absent && !hl && d.training && <span className="self-start mt-auto text-[10px] font-semibold text-amber-700 dark:text-amber-400">Training</span>}
                   </button>
                 );
               })}
               <div className="rounded-md bg-orange-50 dark:bg-orange-950/30 px-2 py-1.5 min-h-[5.25rem] flex flex-col gap-0.5 text-[11px] leading-snug text-neutral-600 dark:text-neutral-300">
                 <span className="text-[10px] font-semibold uppercase tracking-wide text-orange-800/70 dark:text-orange-200/70">Paying</span>
-                <span className="text-base font-bold text-orange-800 dark:text-orange-200 leading-tight">{pay > 0 ? fmtH(pay) : allAhead ? "—" : "0h"}</span>
-                <span className="mt-auto">{otW > 0 ? `+${fmtH(otW)} OT · ` : ""}{waiting > 0 ? `${fmtH(waiting)} waiting` : allAhead ? "upcoming" : "all decided"}</span>
+                {wkSaving ? (
+                  <Loader2 className="w-4 h-4 my-1 animate-spin text-orange-800/70 dark:text-orange-200/70" aria-label="Saving" />
+                ) : (
+                  <span className="text-base font-bold text-orange-800 dark:text-orange-200 leading-tight">{pay > 0 ? fmtH(pay) : allAhead ? "—" : "0h"}</span>
+                )}
+                <span className={`mt-auto ${wkSaving ? "invisible" : ""}`}>{otW > 0 ? `incl. ${fmtH(otW)} OT · ` : ""}{waiting > 0 ? `${fmtH(waiting)} waiting` : allAhead ? "upcoming" : "all decided"}</span>
               </div>
               {expand && (
                 <div className="col-span-full rounded-xl border-2 border-orange-300 dark:border-orange-900 bg-white dark:bg-neutral-900 shadow-md p-4 my-1">
@@ -2418,56 +2983,62 @@ export default function CutoffReviewCalendar({ cutoffId }) {
             const d = days[iso], m = dayModels[iso];
             const row = simpleRowOf(m);
             const sel = selectedDay === iso;
-            const ot = otChipFor(iso, m);
+            const savingDay = daySaving(iso);
+            const ot = savingDay ? null : otChipFor(iso, m);
+            const rowDis = PAUSED || savingDay;
             if (!d || d.status === "off") {
               return (
                 <div key={iso} className={`${cols} px-2.5 py-2 border-b border-neutral-100 dark:border-neutral-800 text-neutral-400`}>
                   <span className="font-semibold">{fmtIsoDay(iso)}</span>
-                  <span className="col-span-6">{iso > todayIso ? "Upcoming" : "Day off · no punches"}</span>
+                  <span className={`col-span-6 ${hlByIso[iso] ? "text-blue-700 dark:text-blue-300" : absentByIso[iso] ? "text-red-700 dark:text-red-400" : ""}`}>{hlByIso[iso] ? hlText(hlByIso[iso], false) : absentByIso[iso] ? absentText(absentByIso[iso]) : iso > todayIso ? "Upcoming" : "Day off · no punches"}</span>
                 </div>
               );
             }
             const st = row?.rec.localStatus;
             const inN = row ? inNote(row.staff.inState) : null;
-            const outN = row ? outNote(row.staff.outState) : null;
+            const outN = row ? outNoteFor(row.rec, row.staff.outState) : null;
             return (
               <div key={iso}>
                 <div className={`${cols} px-2.5 py-2 border-b border-neutral-100 dark:border-neutral-800 ${sel ? "bg-orange-50 dark:bg-orange-950/20" : ""}`}>
                   <button type="button" onClick={() => pickDay(iso)} aria-expanded={sel} className="text-left font-bold inline-flex items-center gap-1.5 text-neutral-900 dark:text-neutral-100">
                     <span className={`w-2 h-2 rounded-full flex-shrink-0 ${STATUS_DOT[d.status] || "hidden"}`} />
                     {fmtIsoDay(iso)}
+                    {hlByIso[iso] && <HLChip g={hlByIso[iso]} punched />}
                     <ChevronDown className={`w-3 h-3 text-neutral-400 transition-transform ${sel ? "rotate-180" : ""}`} />
                   </button>
                   {row ? (
                     <>
                       <span><strong>{fmtTime(row.staff.rawIn, tz)}</strong> <span className={`text-xs ${inN.tone}`}>{inN.text}</span></span>
-                      <span>{row.staff.rawOut ? <><strong>{fmtTime(row.staff.rawOut, tz)}</strong> <span className={`text-xs ${outN.tone}`}>{outN.text}</span></> : <span className="text-xs text-red-600 dark:text-red-400 font-semibold">no clock-out</span>}</span>
+                      <span>
+                        {row.staff.rawOut ? <><strong>{fmtTime(row.staff.rawOut, tz)}</strong> <span className={`text-xs ${outN.tone}`}>{outN.text}</span></> : <span className="text-xs text-red-600 dark:text-red-400 font-semibold">no clock-out</span>}
+                        {partLeavesOf(m).map((x) => <span key={x.key} className="block text-[11px] text-blue-700 dark:text-blue-300">{partLeaveLine(x)}</span>)}
+                      </span>
                     </>
                   ) : (
                     <span className="col-span-2 text-neutral-500 text-xs">{dayModel && sel ? "" : "Open the day for details"}</span>
                   )}
                   <span className="font-semibold">{m?.clocked > 0 ? fmtH(m.clocked) : "—"}</span>
-                  <span>{ot ? <span className={`px-1.5 rounded text-[11px] font-bold ${ot.cls}`}>{ot.text}</span> : <span className="text-neutral-400">—</span>}</span>
-                  <span className={`font-bold ${d.status === "approved" ? "text-green-700 dark:text-green-400" : d.status === "excluded" ? "text-neutral-400" : ""}`}>{m ? fmtH(m.paying) : "—"}</span>
+                  <span>{ot ? <span title={ot.title} className={`px-1.5 rounded text-[11px] font-bold ${ot.cls}`}>{ot.text}</span> : <span className="text-neutral-400">—</span>}</span>
+                  <span className={`font-bold ${d.status === "approved" ? "text-green-700 dark:text-green-400" : d.status === "excluded" ? "text-neutral-400" : ""}`}>{savingDay ? <Loader2 className="w-3.5 h-3.5 animate-spin text-neutral-400" aria-label="Saving" /> : m ? fmtH(m.paying) : "—"}</span>
                   <span className="flex items-center gap-1.5">
                     {row && !st && isOpenPeriod && row.staff.outState.kind !== "noOut" ? (
                       <>
                         {isDaily && withOtHoursOf(m) > dailyThr + 0.005 ? (
                           <>
-                            <button type="button" disabled={PAUSED || busy} title={PAUSED ? PAUSE_TIP : ""} onClick={() => { setSelectedDay(iso); decideDay(iso, row, "ot"); }} className="h-8 px-2.5 rounded-md bg-orange-700 text-white text-xs font-semibold whitespace-nowrap disabled:opacity-40 dark:bg-orange-600">Approve + OT</button>
-                            <button type="button" disabled={PAUSED || busy} title={PAUSED ? PAUSE_TIP : ""} onClick={() => { setSelectedDay(iso); decideDay(iso, row, "reg"); }} className="h-8 px-2.5 rounded-md border border-neutral-300 bg-white text-xs font-semibold whitespace-nowrap disabled:opacity-40 dark:border-neutral-700 dark:bg-neutral-900">No OT</button>
+                            <button type="button" disabled={rowDis} title={PAUSED ? PAUSE_TIP : ""} onClick={() => { setSelectedDay(iso); decideDay(iso, row, "ot"); }} className="h-8 px-2.5 rounded-md bg-orange-700 text-white text-xs font-semibold whitespace-nowrap disabled:opacity-40 dark:bg-orange-600">Approve + OT</button>
+                            <button type="button" disabled={rowDis} title={PAUSED ? PAUSE_TIP : ""} onClick={() => { setSelectedDay(iso); decideDay(iso, row, "reg"); }} className="h-8 px-2.5 rounded-md border border-neutral-300 bg-white text-xs font-semibold whitespace-nowrap disabled:opacity-40 dark:border-neutral-700 dark:bg-neutral-900">No OT</button>
                           </>
                         ) : (
-                          <button type="button" disabled={PAUSED || busy} title={PAUSED ? PAUSE_TIP : ""} onClick={() => { setSelectedDay(iso); decideDay(iso, row, "approve"); }} className="h-8 px-3 rounded-md bg-orange-700 text-white text-xs font-semibold disabled:opacity-40 dark:bg-orange-600">Approve</button>
+                          <button type="button" disabled={rowDis || row.scheduleBlocked} title={PAUSED ? PAUSE_TIP : row.scheduleBlocked ? SHIFT_ON_LEAVE_MSG : ""} onClick={() => { setSelectedDay(iso); decideDay(iso, row, "approve"); }} className="h-8 px-3 rounded-md bg-orange-700 text-white text-xs font-semibold disabled:opacity-40 dark:bg-orange-600">Approve</button>
                         )}
                         {row.rec.actions?.includes("exclude") && (
-                          <button type="button" disabled={PAUSED || busy} title={PAUSED ? PAUSE_TIP : "Exclude"} onClick={() => { setSelectedDay(iso); setExTarget({ row, suggested: null, iso }); setExChoice(""); setExNote(""); }} className="h-8 px-2.5 rounded-md border border-red-200 bg-white text-red-700 text-xs font-semibold disabled:opacity-40 dark:border-red-900 dark:bg-neutral-900 dark:text-red-400">Exclude</button>
+                          <button type="button" disabled={rowDis} title={PAUSED ? PAUSE_TIP : "Exclude"} onClick={() => { setSelectedDay(iso); setExTarget({ row, suggested: null, iso }); setExChoice(""); setExNote(""); }} className="h-8 px-2.5 rounded-md border border-red-200 bg-white text-red-700 text-xs font-semibold disabled:opacity-40 dark:border-red-900 dark:bg-neutral-900 dark:text-red-400">Exclude</button>
                         )}
                       </>
                     ) : row && st ? (
                       <>
                         <span className={`flex-1 text-xs font-semibold ${st === "excluded" ? "text-neutral-500" : "text-green-700 dark:text-green-400"}`}>{st === "excluded" ? "✕ Excluded" : `✓ Approved${modeLabel(row.rec) ? ` · ${modeLabel(row.rec)}` : ""}`}</span>
-                        {isOpenPeriod && <TextLink disabled={PAUSED} onClick={() => resetDay(row)}>Reset to pending</TextLink>}
+                        {isOpenPeriod && <TextLink disabled={rowDis} onClick={() => resetDay(row)}>{savingLabel(iso, "reset", "Reset to pending")}</TextLink>}
                       </>
                     ) : (
                       <TextLink onClick={() => pickDay(iso)}>{sel ? "Close" : "Open"}</TextLink>
@@ -2497,13 +3068,13 @@ export default function CutoffReviewCalendar({ cutoffId }) {
 
       {/* ── Header ── */}
       <div className="sticky top-0 z-30 bg-white dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800">
-        <div className="flex items-center justify-between gap-4 flex-wrap px-4 sm:px-6 py-3">
-          <div className="flex items-center gap-3 min-w-0 flex-wrap">
-            <Button variant="outline" size="icon" className="h-9 w-9 flex-shrink-0" onClick={() => router.push("/dashboard/company/cutoff-periods")} aria-label="Back to cutoff periods">
+        {/* One row from sm up: the grey line shortens before anything wraps */}
+        <div className="flex items-center gap-x-4 gap-y-2 flex-wrap sm:flex-nowrap px-4 sm:px-6 py-2.5">
+          <div className="flex items-center gap-3 min-w-0 flex-1 basis-full sm:basis-0">
+            <Button variant="outline" size="icon" className="h-9 w-9 flex-shrink-0" onClick={() => router.push("/dashboard/company/cutoff-periods")} aria-label="Back to cutoff periods" title="Back to cutoff periods">
               <ArrowLeft className="w-4 h-4" />
             </Button>
             <div className="min-w-0">
-              <p className="text-xs text-neutral-500 truncate">Cutoff periods / {getDepartmentName(cutoff?.departmentId)}</p>
               <h1 className="sr-only">{fmtRange(cutoff?.periodStart, cutoff?.periodEnd)}</h1>
               <CutoffSwitcher
                 token={token}
@@ -2513,22 +3084,21 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                 title={fmtRange(cutoff?.periodStart, cutoff?.periodEnd)}
                 onNavigate={(id) => router.push(`/dashboard/company/cutoff-periods/${id}/review`)}
               />
+              <p className="pl-2 text-xs text-neutral-500 truncate" title={headerMeta}>{headerMeta}</p>
             </div>
-            <Badge className="border-0 bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-400 whitespace-nowrap capitalize">
-              {cutoff?.status || "open"} · Pays {fmtShortDate(cutoff?.paymentDate)}
-            </Badge>
-            {ruleLabel && (
-              <Badge className="border-0 bg-orange-100 text-orange-800 dark:bg-orange-950/40 dark:text-orange-300 whitespace-nowrap gap-1">
-                <TrendingUp className="w-3 h-3" /> OT rule · {ruleLabel}
-              </Badge>
-            )}
-            <CutoffHistoryButton cutoff={cutoff} />
           </div>
-          <div className="flex items-center gap-3">
-            <div className="text-right text-xs leading-tight text-neutral-500">
-              <p><strong className="text-orange-800 dark:text-orange-300">{fmtH(headerOT)}</strong> OT to decide</p>
-              <p><strong className="text-neutral-900 dark:text-neutral-100">{headerLeft}</strong> day{headerLeft === 1 ? "" : "s"} left to review</p>
-            </div>
+          <div className="flex items-center gap-3 flex-shrink-0">
+            <Badge className="border-0 bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-400 whitespace-nowrap capitalize">
+              {cutoff?.status || "open"}
+            </Badge>
+            {employees.length > 0 && (
+              <span className="text-xs whitespace-nowrap text-neutral-500" title="Days to review and overtime to decide, for everyone in this cutoff">
+                {headerTodo
+                  ? <><strong className="text-orange-800 dark:text-orange-300">{headerTodo}</strong> left</>
+                  : "All reviewed"}
+              </span>
+            )}
+            <CutoffHistoryButton cutoff={cutoff} compact />
             {refreshingOT && <Loader2 className="w-4 h-4 animate-spin text-neutral-400" aria-label="Updating overtime" />}
             {isOpenPeriod && (
               isAdmin && !PREVIEW && (
@@ -2538,7 +3108,7 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                   tz={tz}
                   lastSync={cutoff?.lastSync || null}
                   onRunningChange={setSyncRunning}
-                  onDone={async () => { await refreshApprovals(); refreshOTBlocks(); facePhotos?.reload?.(); }}
+                  onDone={() => refreshApprovals(null, { timelogs: true })} // a sync can add punches: full reload (blocks + photos come with it)
                 />
               )
             )}
@@ -2578,6 +3148,9 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                 </div>
                 <p className="text-xs text-neutral-500">
                   {totals.daysLogged} day{totals.daysLogged === 1 ? "" : "s"} logged · {totals.toReview} to review · {totals.leaves} leave
+                  {emp.holidayLeaveHours > 0 && (
+                    <span title="Paid Holiday Leave. Not part of OT: OT counts worked hours only."> · Holiday Leave {fmtHLHours(emp.holidayLeaveHours)}</span>
+                  )}
                 </p>
               </div>
               {isOpenPeriod && cleanIsos.length > 0 && (
@@ -2594,7 +3167,10 @@ export default function CutoffReviewCalendar({ cutoffId }) {
               )}
               <div className="flex items-stretch">
                 {[
-                  { k: "Approved", v: fmtH(totals.approved), cls: "text-green-700 dark:text-green-400" },
+                  // BB-170: fixed-hours employees are paid the row's hours (flat − absent days), not their punches
+                  emp.fixedHours
+                    ? { k: "Approved", v: <>{fmtH(emp.fixedHours.hours)} <span className="text-xs font-semibold">fixed</span></>, cls: "text-green-700 dark:text-green-400" }
+                    : { k: "Approved", v: fmtH(totals.approved), cls: "text-green-700 dark:text-green-400" },
                   { k: "Waiting", v: fmtH(totals.waiting), cls: "text-amber-800 dark:text-amber-300" },
                   { k: "OT to decide", v: fmtH(empPendingOT), cls: empPendingOT > 0 ? "text-orange-700 dark:text-orange-400" : "text-neutral-400" },
                   { k: "Clocked", v: fmtH(totals.clocked), cls: "text-neutral-900 dark:text-neutral-100" },
@@ -2607,6 +3183,26 @@ export default function CutoffReviewCalendar({ cutoffId }) {
               </div>
             </section>
 
+            {/* BB-170: fixed-hours pay — flat hours less absent rostered days; Edit / Use calculated on open cutoffs */}
+            {emp.fixedHours && (
+              <section className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-4 py-3 flex items-start gap-3 flex-wrap">
+                <div className="flex-1 min-w-[220px]">
+                  <FixedHoursSummary row={emp.fixedHours} companyTimezone={tz} isOpen={isOpenPeriod} />
+                </div>
+                {isOpenPeriod && (
+                  <div className="flex items-center gap-2">
+                    {emp.fixedHours.absences?.manualOverride && (
+                      <Button size="sm" variant="outline" disabled={PAUSED || r.fixedHoursAutoId === emp.fixedHours.id} title={PAUSED ? PAUSE_TIP : "Go back to flat hours less absent days"} onClick={() => r.applyCalculatedFixedHours(emp.fixedHours)} className="gap-1.5">
+                        {r.fixedHoursAutoId === emp.fixedHours.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        Use calculated hours
+                      </Button>
+                    )}
+                    <Button size="sm" variant="outline" disabled={PAUSED} title={PAUSED ? PAUSE_TIP : "Set the hours by hand (stops the automatic recalculation)"} onClick={() => r.openFixedHoursEdit(emp.fixedHours)}>Edit hours</Button>
+                  </div>
+                )}
+              </section>
+            )}
+
             {/* Cutoff-basis OT: one decision per employee for the whole period */}
             {isCutoffBasis && periodBlock && (
               <section className="rounded-xl border border-orange-200 dark:border-orange-900 bg-orange-50/60 dark:bg-orange-950/20 px-4 py-3 flex items-center gap-3 flex-wrap text-sm">
@@ -2616,11 +3212,16 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                 </span>
                 {blockStatus(periodBlock) === "pending" && isOpenPeriod ? (
                   <>
-                    <Button size="sm" className="bg-orange-700 hover:bg-orange-800 text-white dark:bg-orange-600" disabled={PAUSED} title={PAUSED ? PAUSE_TIP : ""} onClick={() => doOTBlock(periodBlock.id, "approve")}>Approve OT</Button>
-                    <Button size="sm" variant="outline" disabled={PAUSED} title={PAUSED ? PAUSE_TIP : ""} onClick={() => doOTBlock(periodBlock.id, "exclude")}>No OT</Button>
+                    <Button size="sm" className="bg-orange-700 hover:bg-orange-800 text-white dark:bg-orange-600" disabled={PAUSED || blockSaving(periodBlock.id)} title={PAUSED ? PAUSE_TIP : ""} onClick={() => patchBlock([], "period-approve", periodBlock.id, "approve")}>{savingLabel(null, "period-approve", "Approve OT")}</Button>
+                    <Button size="sm" variant="outline" disabled={PAUSED || blockSaving(periodBlock.id)} title={PAUSED ? PAUSE_TIP : ""} onClick={() => patchBlock([], "period-exclude", periodBlock.id, "exclude")}>{savingLabel(null, "period-exclude", "No OT")}</Button>
                   </>
                 ) : (
-                  <Chip kind={blockStatus(periodBlock) === "approved" ? "ok" : "neutral"}>{blockStatus(periodBlock) === "approved" ? "✓ OT approved" : "No OT"}</Chip>
+                  <>
+                    <Chip kind={blockStatus(periodBlock) === "approved" ? "ok" : "neutral"}>{blockStatus(periodBlock) === "approved" ? "✓ OT approved" : "No OT"}</Chip>
+                    {isOpenPeriod && blockStatus(periodBlock) !== "pending" && (
+                      <Button size="sm" variant="outline" disabled={PAUSED || blockSaving(periodBlock.id)} title={PAUSED ? PAUSE_TIP : "Put the OT decision back to pending"} onClick={() => patchBlock([], "period-reset", periodBlock.id, "reset")}>{savingLabel(null, "period-reset", "Reset OT")}</Button>
+                    )}
+                  </>
                 )}
               </section>
             )}
@@ -2649,24 +3250,21 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                     { value: "calendar", label: "Calendar", icon: <CalendarDays className="w-3.5 h-3.5" /> },
                   ]}
                 />
-                <span className="inline-flex items-center gap-2">
-                  Open a day in
-                  <Segmented
-                    label="Open a day in"
-                    value={openIn}
-                    onChange={changeOpenIn}
-                    options={[
-                      { value: "side", label: "Side panel", title: "Open the day on the right, next to your team" },
-                      { value: "inline", label: "Inline", title: "Open the day right under its week" },
-                    ]}
-                  />
-                </span>
+                <Segmented
+                  label="Open a day in"
+                  value={openIn}
+                  onChange={changeOpenIn}
+                  options={[
+                    { value: "side", label: "Side panel", title: "Open a day on the right, next to your team" },
+                    { value: "inline", label: "Inline", title: "Open a day right under its week. Click the day again to close it." },
+                  ]}
+                />
                 <span className="flex-1" />
                 <span className="inline-flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-amber-500" />To review</span>
                 <span className="inline-flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-green-600" />Approved</span>
                 <span className="inline-flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-neutral-400" />Excluded</span>
                 {isDaily && (
-                  <span className="inline-flex items-center gap-1.5"><span className="px-1 rounded bg-orange-700 text-white text-[10px] font-bold dark:bg-orange-600">OT</span>Past {dailyThr}h, needs a decision</span>
+                  <span className="inline-flex items-center gap-1.5"><span className="px-1 rounded bg-orange-700 text-white text-[10px] font-bold dark:bg-orange-600">OT</span>OT to decide</span>
                 )}
               </div>
               <div className="p-3">
@@ -2727,7 +3325,10 @@ export default function CutoffReviewCalendar({ cutoffId }) {
                         {/* width = share of worked days already decided */}
                         <span className="block h-full bg-green-600" style={{ width: `${pctDone}%` }} />
                       </span>
-                      <span className="text-xs text-neutral-500 truncate">{e.decided} of {e.worked} days approved · {fmtH(e.clockedTotal)} clocked</span>
+                      <span className="text-xs text-neutral-500 truncate">
+                        {e.fixedHours && <strong className="font-semibold text-neutral-700 dark:text-neutral-300">{fmtH(e.fixedHours.hours)} fixed · </strong>}
+                        {e.decided} of {e.worked} days approved · {fmtH(e.clockedTotal)} clocked
+                      </span>
                     </span>
                   </button>
                 );
@@ -2735,11 +3336,6 @@ export default function CutoffReviewCalendar({ cutoffId }) {
             </div>
           </section>
 
-          {openIn === "inline" && (
-            <p className="rounded-xl border border-dashed border-neutral-300 dark:border-neutral-700 px-3 py-2 text-xs text-neutral-500">
-              Inline: the day opens right under its week. Click it again to close. Switch to Side panel to keep it on the right.
-            </p>
-          )}
         </aside>
       </div>
 
@@ -2749,7 +3345,7 @@ export default function CutoffReviewCalendar({ cutoffId }) {
           <DialogHeader>
             <DialogTitle className="text-base">Which shift is this?</DialogTitle>
             <DialogDescription>
-              {shiftPick && <>{emp?.name} · {fmtIsoDay(shiftPick.iso)} has more than one shift. Scheduled pays the full shift you pick.</>}
+              {shiftPick && <>{emp?.name} · {fmtIsoDay(shiftPick.iso)} has more than one shift. {shiftPick.shifts.some((s) => s.onLeave) ? "Scheduled pays the time worked in the shift you pick. Leave pays the rest." : "Scheduled pays the full shift you pick."}</>}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
@@ -2762,20 +3358,30 @@ export default function CutoffReviewCalendar({ cutoffId }) {
               if (startIso && endIso && (sh.crossesMidnight || new Date(endIso) <= new Date(startIso))) {
                 endIso = fromCompanyTzInput(`${isoAddDays(day, 1)}T${shiftHHMM(sh.endTime)}`, zone);
               }
+              const off = fullyOnLeave(sh.onLeave); // BB-168 (4d): the leave already pays it
+              const leaveNote = shiftLeaveNote(sh);
+              const suggested = !off && shiftPick.row.rec.suggestedShift?.id === sh.id; // BB-121: hint only, the click decides
               return (
                 <button
                   key={sh.id}
                   type="button"
+                  disabled={off}
                   onClick={() => { const p = shiftPick; setShiftPick(null); decideDay(p.iso, p.row, p.kind, sh.id); }}
-                  className="w-full text-left rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2.5 hover:border-orange-400 hover:bg-orange-50/50 dark:hover:bg-orange-950/20"
+                  className={`w-full text-left rounded-lg border px-3 py-2.5 ${off
+                    ? "border-neutral-100 dark:border-neutral-800 cursor-not-allowed opacity-60"
+                    : `hover:border-orange-400 hover:bg-orange-50/50 dark:hover:bg-orange-950/20 ${suggested ? "border-orange-300 dark:border-orange-800" : "border-neutral-200 dark:border-neutral-800"}`}`}
                 >
-                  <p className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">{sh.shiftName || "Shift"}</p>
+                  <p className={`flex items-center justify-between gap-2 text-sm font-semibold ${off ? "text-neutral-500" : "text-neutral-900 dark:text-neutral-100"}`}>
+                    {sh.shiftName || "Shift"}
+                    {suggested && <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full border border-orange-200 dark:border-orange-900 text-orange-700 dark:text-orange-400">Best match</span>}
+                  </p>
                   {startIso && endIso && (
                     <p className="text-xs text-neutral-600 dark:text-neutral-300">
                       {fmtTime(startIso, tz)} – {fmtTime(endIso, tz)}
                       {zone !== tz && <span className="text-neutral-400"> · {fmtTime(startIso, zone)} – {fmtTime(endIso, zone)} {zoneCity(zone)} time</span>}
                     </p>
                   )}
+                  {leaveNote && <p className="text-[11px] text-neutral-500">{leaveNote}</p>}
                 </button>
               );
             })}

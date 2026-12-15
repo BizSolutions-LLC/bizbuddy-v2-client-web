@@ -72,10 +72,10 @@ const companyDocsContent = [
       {
         title: "Adding an employee",
         steps: [
-          "Go to Organizations & People → Employees and click Add Employee.",
-          "Fill in Basic Information: First Name, Last Name, Email and Password are required. Choose a Role (Employee, Supervisor or Admin) and a Department.",
-          "Optionally fill in Employment Details such as Employee ID, Hire Date, Job Title, Employment Status, Work Location, Employment Type, Exempt Status, Probation End Date and Time Zone.",
-          "Click Create Employee.",
+          "Go to Organizations & People → Employees and click Add employee.",
+          "First name, Last name, Email and Password are required. Choose a Role (Employee, Supervisor or Admin) and a Department, and add the Employee ID, Job title and Hire date if you have them.",
+          "Open More details for the phone number, time zone and employment details.",
+          "Click Add employee.",
         ],
         tips: [
           "If the department has active schedules, an Apply Department Schedules dialog lets you choose which ones to assign to the new employee.",
@@ -83,21 +83,21 @@ const companyDocsContent = [
       },
       {
         title: "Editing an employee",
-        body: "Use the Edit row action to update profile, address and employment details, change the Direct Supervisor, or change the Account status. Leave New Password blank to keep the current password. View Details shows the full record.",
+        body: "Use the Edit row action to update an employee. Phone, address, direct supervisor and employment details are under More details. Leave New password blank to keep the current one. Click a row to see the full record, with a list of what's still missing.",
         tips: [
-          "Account status has its own row. Inactive accounts can't sign in or use BizBuddy until they're set back to Active.",
-          "Saving an active employee as Inactive asks you to confirm (Deactivate this account?). Choose Deactivate account to save, or Cancel to keep them active.",
+          "Inactive accounts can't sign in or use BizBuddy until they're set back to Active.",
+          "Saving an active employee as Inactive asks you to confirm first. Choose Deactivate account to save, or Cancel to keep them active.",
         ],
       },
       {
         title: "Driver schedule",
         companyType: "DAYCARE",
-        body: "When editing an employee, turn on Driver Schedule under DayCare Settings for employees who follow a driver shift. Their punch type is then assigned automatically at shift boundaries.",
+        body: "When editing an employee, turn on Driver schedule under More details for employees who follow a driver shift. Their punch type is then assigned automatically at shift boundaries.",
       },
       {
         title: "Importing employees from CSV",
         steps: [
-          "Click Import Guide to see the required headers, then Download Sample CSV.",
+          "Click the CSV import guide button to see the required headers, then Download Sample CSV.",
           "The first row of the sample is a guide to the allowed values (it starts with #) and is never imported. You can delete it or leave it in; add your employees below it.",
           "Fill in the file. departmentId, employeeId, hireDate and the employment-detail columns are optional.",
           "Click Import CSV and choose your file.",
@@ -110,11 +110,15 @@ const companyDocsContent = [
       },
       {
         title: "Exporting employees",
-        body: "Use Export Excel (all fields) or Export PDF to download every employee you can see.",
+        body: "Use Export to download every employee you can see, as Excel (all fields) or PDF. Search and filters don't change the file.",
       },
       {
-        title: "Deleting an employee",
-        body: "Use the Delete row action, then type the employee's full name to confirm. This permanently removes their account and login access, profile data and schedule assignments. Time logs are kept for payroll records.",
+        title: "Finding employees",
+        body: "Click a card at the top to filter by it, such as Inactive or Needs setup (no employee ID, department or job title). Search looks at name, email, username and employee ID. You can also filter by role, department or first letter, and sort by first or last name."
+      },
+      {
+        title: "Deactivating an employee",
+        body: "Use the Deactivate row action when someone leaves. They're signed out and can't use BizBuddy, but their profile, time logs and schedules stay. Use Reactivate to give them access again.",
       },
     ],
   },

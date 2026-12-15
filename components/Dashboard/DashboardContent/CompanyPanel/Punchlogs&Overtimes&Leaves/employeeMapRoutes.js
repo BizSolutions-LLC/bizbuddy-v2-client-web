@@ -250,8 +250,8 @@ export function coverageClass(coverage) {
 
 // ── Live tab ─────────────────────────────────────────────────────────────────
 // Live redesign (2026-11-26): one status per clocked-in person, drives the pin colour, the side-panel
-// groups and the popup badge. Site state comes from the server's position.site (requested in
-// docs/server-request-BB-128-live-site.md); until it ships, people with a fresh position are "unknown".
+// groups and the popup badge. Site state comes from the server's position.site;
+// without it, people with a fresh position are "unknown".
 // Pin colours are runtime values for Leaflet divIcons (not Tailwind classes), Tailwind palette hexes.
 export const LIVE_STATUS = {
   mocked:  { label: "Fake GPS flagged", pin: "#171717", text: "text-red-600 dark:text-red-400", needsLook: true, rank: 0 },

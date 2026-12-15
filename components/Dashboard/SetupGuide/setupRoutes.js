@@ -1,6 +1,6 @@
 // components/Dashboard/SetupGuide/setupRoutes.js
 // BB-115 — maps the server's step `page` to a client route. `navId` is the sidebar nav id
-// used for plan locking (lockChildByPlan). `null` = no page on web yet (holidays).
+// used for plan locking (lockChildByPlan). `null` = no page on web yet.
 
 const PAGES = {
   company_profile:     { navId: "company/profile",        route: "/dashboard/company/profile" },
@@ -15,7 +15,7 @@ const PAGES = {
   leave_policies:      { navId: "company/configurations", route: "/dashboard/company/configurations/leave?section=leave-types" },
   leave_settings:      { navId: "company/configurations", route: "/dashboard/company/configurations/leave?section=leave-credits" },
   payroll_settings:    { navId: "employee/payroll",       route: "/dashboard/employee/payroll?tab=company" },
-  holidays:            null,
+  holidays:            { navId: "company/configurations", route: "/dashboard/company/configurations/holidays" }, // BB-169
 };
 
 export function resolveStepPage(page) {
