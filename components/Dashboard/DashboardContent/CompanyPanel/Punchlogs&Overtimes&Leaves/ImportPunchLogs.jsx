@@ -3,7 +3,7 @@
 
 // BB-108 — the template comes pre-filled (one row per employee per date, like Upload
 // Schedule), so admins only type clock-in / clock-out. Blank rows are days off and the
-// server skips them. Contract: docs/server-request-BB-108-import-punch-logs.md.
+// server skips them.
 
 import { useMemo, useRef, useState } from "react";
 import { Upload, Download, Loader2, Lock, FileSpreadsheet, XCircle, CheckCircle2, Info } from "lucide-react";

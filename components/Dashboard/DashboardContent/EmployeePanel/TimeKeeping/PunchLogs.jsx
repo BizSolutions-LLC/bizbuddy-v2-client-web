@@ -307,6 +307,9 @@ export default function PunchLogs() {
   // Request Punch shift-type picker uses the API-driven signal (not the env-var list above)
   // per BB-065 follow-up: don't hardcode a company-id list for Driver/Aide gating.
   const [isDayCareCompany, setIsDayCareCompany] = useState(false);
+  // An old Driver/Aide punch was loaded → its types stay in the Punch type filter even when the setting is
+  // off. Kept once seen, so filtering by Regular doesn't take the options away.
+  const [seenDriverAide, setSeenDriverAide] = useState(false);
   // BB-161: pre-approval mode → OT is requested during today's shift (Punch page), not after the punch
   const [otPreApprovalOn, setOtPreApprovalOn] = useState(false);
 
@@ -587,6 +590,7 @@ export default function PunchLogs() {
           return { ...t, coffeeMins: coffeeMinutes(t.coffeeBreaks), lunchMins: lunchMinutesStr(t.lunchBreak), _lunchNum: lunchMinutesNum(t.lunchBreak) };
         })
       );
+      if ((j.data || []).some((t) => String(t.punchType || "").startsWith("DRIVER_AIDE"))) setSeenDriverAide(true);
       if (j.pagination) setTotalPages(j.pagination.totalPages ?? 1);
       if (j.summary) setServerSummary({
         total:      j.summary.total      ?? 0,
@@ -1435,9 +1439,13 @@ export default function PunchLogs() {
                   <SelectContent>
                     <SelectItem value="all">All types</SelectItem>
                     <SelectItem value="REGULAR">Regular</SelectItem>
-                    <SelectItem value="DRIVER_AIDE">Driver/Aide</SelectItem>
-                    <SelectItem value="DRIVER_AIDE_AM">Driver AM</SelectItem>
-                    <SelectItem value="DRIVER_AIDE_PM">Driver PM</SelectItem>
+                    {(isDayCareCompany || seenDriverAide || queryParams.punchType.startsWith("DRIVER_AIDE")) && (
+                      <>
+                        <SelectItem value="DRIVER_AIDE">Driver/Aide</SelectItem>
+                        <SelectItem value="DRIVER_AIDE_AM">Driver AM</SelectItem>
+                        <SelectItem value="DRIVER_AIDE_PM">Driver PM</SelectItem>
+                      </>
+                    )}
                     <SelectItem value="TRAINING">Training</SelectItem>
                   </SelectContent>
                 </Select>
@@ -1482,7 +1490,7 @@ export default function PunchLogs() {
               <CardTitle className="flex items-center gap-2">
                 <div className="p-2 rounded-xl bg-orange-500 text-white shadow-lg"><Clock className="h-4 w-4" /></div>
                 Punch Logs
-                {isDayCare && (
+                {isDayCare && isDayCareCompany && (
                   <span className="hidden sm:inline-flex ml-2 text-xs font-normal text-muted-foreground items-center gap-1">
                     <Car className="h-3 w-3 text-blue-500" /> Driver/Aide: 1.25 AM + Regular + 1.25 PM
                   </span>

@@ -78,6 +78,7 @@ import {
   dateOnlyToLabel,
   resolveLeavePayStatus,
   NO_SHIFT_TOOLTIP,
+  SHIFT_ON_LEAVE_MSG, // BB-168
   SHOW_LEFT_EARLY_TAG,
   SHOW_TOO_EARLY_TAG,
   SHOW_AUTO_CLOCKOUT_TAG,
@@ -88,7 +89,11 @@ import {
   OtPreApprovalContext, // BB-161
   OtRequestLine,        // BB-161
   OtRuleNote,           // BB-161
+  buildCutoffReport,    // BB-112 "Report a problem"
+  FixedHoursSummary,
+  fmtHLHours,           // BB-169
 } from "./cutoffReviewShared";
+import { openFeedback } from "@/components/common/FeedbackWidget";
 import { FacePhotoProvider, FacePhotoIcons, FacePhotoViewer } from "./cutoffFacePhotos"; // BB-141
 import { CutoffHistoryButton } from "./cutoffPeriodsShared"; // BB-149 follow-up
 
@@ -303,6 +308,8 @@ const TagPill = ({ cls, label, tooltip }) => {
     flag:         "bg-amber-50  text-amber-700  border border-amber-200",
     ot:           "bg-violet-50 text-violet-700 border border-violet-200",
     auto:         "bg-sky-50    text-sky-700    border border-sky-200",
+    autoPending:  "bg-amber-50  text-amber-700  border border-amber-200", // BB-121 item 9
+    autoDone:     "bg-neutral-100 text-neutral-500 border border-neutral-200",
     tooEarly:     "bg-orange-50 text-orange-700 border border-orange-200",
     paidLeave:    "bg-emerald-50  text-emerald-700  border border-emerald-200",
     partialLeave: "bg-amber-50    text-amber-700    border border-amber-200",
@@ -348,6 +355,30 @@ const ActionBtn = ({ color, icon: Icon, label, onClick, disabled = false, title 
 
 /** Single timeline row inside an employee card */
 const TimelineRow = ({ rec, onApprove, onApproveOT, onApproveSchedule, onApproveRaw, onEdit, onExclude, onConflict, onReset, onSetPunchType }) => {
+  // BB-169: applied Holiday Leave — paid, never Absent. With punches that day, the punches follow as usual.
+  if (rec.type === "absent" && rec.holidayLeave) {
+    const hl = rec.holidayLeave;
+    const hint = rec.withPunch ? `${hl.holidayName} · Paid Holiday Leave plus hours worked.` : `${hl.holidayName} · Paid Holiday Leave.`;
+    return (
+      <tr className="border-b border-neutral-100 dark:border-neutral-800 last:border-b-0">
+        <td className="px-4 py-2.5 w-20 align-middle">
+          <span className="font-mono text-[11px] font-medium text-neutral-500">{rec.date}</span>
+        </td>
+        <td className="px-3 py-2.5 w-24 align-middle">
+          <span title={hint} className="inline-flex items-center px-2 py-0.5 rounded border border-blue-200 text-[11px] font-bold text-blue-700 dark:border-blue-900 dark:text-blue-300">
+            HL {fmtHLHours(hl.hours)}
+          </span>
+        </td>
+        <td className="px-3 py-2.5 align-middle">
+          <span className="text-xs text-neutral-600 dark:text-neutral-300">{hint}</span>
+        </td>
+        <td className="px-3 py-2.5 w-24 text-right align-middle">
+          <span className="font-mono text-sm font-bold text-blue-700 dark:text-blue-300">{fmtHLHours(hl.hours)}</span>
+        </td>
+        <td className="px-3 py-2.5 w-72" />
+      </tr>
+    );
+  }
   if (rec.type === "absent") {
     return (
       <tr className="border-b border-neutral-100 dark:border-neutral-800 last:border-b-0 bg-neutral-50/60 dark:bg-neutral-900/20">
@@ -585,7 +616,7 @@ const TimelineRow = ({ rec, onApprove, onApproveOT, onApproveSchedule, onApprove
               <div className="flex items-center justify-end gap-1.5">
                 {rec.actions?.includes("approve")          && <ActionBtn color="green"   icon={Check}         label="Approve"      onClick={() => onApprove(rec.id)} />}
                 {rec.actions?.includes("approve-ot")       && <ActionBtn color="purple"  icon={Zap}           label="+ OT"         onClick={() => onApproveOT(rec.id)} />}
-                {rec.actions?.includes("approve-schedule") && <ActionBtn color="green"   icon={Check}         label="Schedule"     onClick={() => onApproveSchedule(rec)} disabled={rec.noShiftToPick} title={rec.noShiftToPick ? NO_SHIFT_TOOLTIP : undefined} />}
+                {rec.actions?.includes("approve-schedule") && <ActionBtn color="green"   icon={Check}         label={rec.scheduleBlocked ? "On leave" : "Schedule"} onClick={() => onApproveSchedule(rec)} disabled={rec.noShiftToPick || rec.scheduleBlocked} title={rec.scheduleBlocked ? SHIFT_ON_LEAVE_MSG : rec.noShiftToPick ? NO_SHIFT_TOOLTIP : undefined} />}
                 {rec.actions?.includes("approve-raw")      && <ActionBtn color="blue"    icon={Clock}         label="Raw"          onClick={() => onApproveRaw(rec.id)} />}
                 {rec.actions?.includes("honor-punch")      && <ActionBtn color="blue"    icon={Clock}         label="Honor Punch"  onClick={() => onConflict(rec.id, "punch")} />}
                 {rec.actions?.includes("honor-leave")      && <ActionBtn color="green"   icon={CalendarCheck} label="Honor Leave"  onClick={() => onConflict(rec.id, "leave")} />}
@@ -599,10 +630,59 @@ const TimelineRow = ({ rec, onApprove, onApproveOT, onApproveSchedule, onApprove
                 {rec.actions?.includes("exclude")          && <ActionBtn color="red"     icon={X}             label="Exclude"      onClick={(e) => { e.stopPropagation(); onExclude(rec.id); }} />}
               </div>
             )}
+            {!isLocked && !isRestOrPreApproved && <LikelyShiftHint rec={rec} />}
+            <ReportRowLink rec={rec} />
           </>
         )}
       </td>
     </tr>
+  );
+};
+
+/** BB-112: { cutoffId, empName } for "Report a problem" on each row (set per employee card) */
+const ReportCtx = React.createContext(null);
+
+/** BB-112: small "Report a problem" link under a row's actions → Send Feedback, pre-filled */
+const ReportRowLink = ({ rec }) => {
+  const ctx = React.useContext(ReportCtx);
+  if (!ctx || !rec?.id) return null;
+  const onClick = (e) => {
+    e.stopPropagation();
+    openFeedback({ ...buildCutoffReport({
+      cutoffId: ctx.cutoffId,
+      empName: ctx.empName,
+      dateLabel: rec.date,
+      rows: [{
+        timeLogId: rec.timeLogId,
+        approvalId: rec.id,
+        hours: rec.localStatus === "approved" ? (rec.actualHours ?? rec.hours) : rec.localStatus === "excluded" ? 0 : rec.hours,
+        status: rec.localStatus,
+      }],
+    }), attachScreenshot: true });
+  };
+  return (
+    <p className="mt-1 text-right">
+      <button
+        type="button"
+        onClick={onClick}
+        className="text-[11px] text-neutral-400 hover:text-neutral-700 hover:underline dark:hover:text-neutral-200"
+        title="Something on this row looks wrong? Send it to the BizBuddy team."
+      >
+        Report a problem
+      </button>
+    </p>
+  );
+};
+
+/** BB-121: "Best match: Whole Day 1 · 7:30 AM – 5:30 PM" under Schedule on a multi-shift day (server suggestedShift, a hint only) */
+const LikelyShiftHint = ({ rec }) => {
+  if (!rec.actions?.includes("approve-schedule") || (rec.availableShifts || []).length < 2 || !rec.suggestedShift) return null;
+  const w = rec.suggestedWindow;
+  return (
+    <p className="mt-1 text-right text-[11px] text-neutral-500" title="The shift the punch overlaps most. Schedule still asks you to pick.">
+      Best match: {rec.suggestedShift.shiftName || "Shift"}{w ? ` · ${w.text}` : ""}
+      {w?.zoneText && <span className="block text-neutral-400">{w.zoneText}</span>}
+    </p>
   );
 };
 
@@ -756,7 +836,7 @@ const PunchSubRow = ({ rec, onApprove, onApproveOT, onApproveSchedule, onApprove
               <div className="flex items-center justify-end gap-1.5">
                 {rec.actions?.includes("approve")          && <ActionBtn color="green"   icon={Check}         label="Approve"      onClick={() => onApprove(rec.id)} />}
                 {rec.actions?.includes("approve-ot")       && <ActionBtn color="purple"  icon={Zap}           label="+ OT"         onClick={() => onApproveOT(rec.id)} />}
-                {rec.actions?.includes("approve-schedule") && <ActionBtn color="green"   icon={Check}         label="Schedule"     onClick={() => onApproveSchedule(rec)} disabled={rec.noShiftToPick} title={rec.noShiftToPick ? NO_SHIFT_TOOLTIP : undefined} />}
+                {rec.actions?.includes("approve-schedule") && <ActionBtn color="green"   icon={Check}         label={rec.scheduleBlocked ? "On leave" : "Schedule"} onClick={() => onApproveSchedule(rec)} disabled={rec.noShiftToPick || rec.scheduleBlocked} title={rec.scheduleBlocked ? SHIFT_ON_LEAVE_MSG : rec.noShiftToPick ? NO_SHIFT_TOOLTIP : undefined} />}
                 {rec.actions?.includes("approve-raw")      && <ActionBtn color="blue"    icon={Clock}         label="Raw"          onClick={() => onApproveRaw(rec.id)} />}
                 {rec.actions?.includes("honor-punch")      && <ActionBtn color="blue"    icon={Clock}         label="Honor Punch"  onClick={() => onConflict(rec.id, "punch")} />}
                 {rec.actions?.includes("honor-leave")      && <ActionBtn color="green"   icon={CalendarCheck} label="Honor Leave"  onClick={() => onConflict(rec.id, "leave")} />}
@@ -770,6 +850,8 @@ const PunchSubRow = ({ rec, onApprove, onApproveOT, onApproveSchedule, onApprove
                 {rec.actions?.includes("exclude")          && <ActionBtn color="red"     icon={X}             label="Exclude"      onClick={(e) => { e.stopPropagation(); onExclude(rec.id); }} />}
               </div>
             )}
+            {!isLocked && !isRestOrPreApproved && <LikelyShiftHint rec={rec} />}
+            <ReportRowLink rec={rec} />
           </>
         )}
       </td>
@@ -850,7 +932,7 @@ const DriverSegmentRow = ({ seg, onApprove, onApproveOT, onApproveSchedule, onAp
           <div className="flex items-center justify-end gap-1.5">
             {seg.actions?.includes("approve")          && <ActionBtn color="green"  icon={Check} label="Approve"  onClick={() => onApprove(seg.id)} />}
             {seg.actions?.includes("approve-ot")       && <ActionBtn color="purple" icon={Zap}   label="+ OT"    onClick={() => onApproveOT(seg.id)} />}
-            {seg.actions?.includes("approve-schedule") && <ActionBtn color="green"  icon={Check} label="Schedule" onClick={() => onApproveSchedule(seg)} />}
+            {seg.actions?.includes("approve-schedule") && <ActionBtn color="green"  icon={Check} label={seg.scheduleBlocked ? "On leave" : "Schedule"} onClick={() => onApproveSchedule(seg)} disabled={seg.scheduleBlocked} title={seg.scheduleBlocked ? SHIFT_ON_LEAVE_MSG : undefined} />}
             {seg.actions?.includes("approve-raw")      && <ActionBtn color="blue"   icon={Clock} label="Raw"      onClick={() => onApproveRaw(seg.id)} />}
             {seg.actions?.includes("exclude")          && <ActionBtn color="red"    icon={X}     label="Exclude"  onClick={() => onExclude(seg.id)} />}
           </div>
@@ -955,14 +1037,11 @@ const FixedHoursNotCounted = () => (
 
 /** BB-089 — fixed-hours (SV) row: flat hours for the cutoff, already approved server-side.
  *  Editable only while the cutoff is open (the PATCH returns 400 once locked/processed). */
-const FixedHoursRow = ({ row, canEdit, onEdit, companyTimezone }) => {
+const FixedHoursRow = ({ row, canEdit, onEdit, onUseCalculated, autoBusy, companyTimezone }) => {
   const fmt     = (n) => parseFloat(n || 0).toFixed(2).replace(/\.?0+$/, "");
   const hours   = Number(row.hours) || 0;
-  const leave   = Number(row.leaveHours) || 0;
-  const regular = Number(row.regularHours) || 0;
-  const editor  = row.editedBy
-    ? `${row.editedBy.profile?.firstName || ""} ${row.editedBy.profile?.lastName || ""}`.trim() || "an admin"
-    : null;
+  // BB-170: a manual value stops the recalculation; "Use calculated" sends { auto: true }
+  const manual  = !!row.absences?.manualOverride;
 
   return (
     <tr className="bg-blue-50/40 dark:bg-blue-900/10 border-b border-blue-100 dark:border-blue-800/30">
@@ -975,23 +1054,17 @@ const FixedHoursRow = ({ row, canEdit, onEdit, companyTimezone }) => {
         </span>
       </td>
       <td className="px-3 py-2.5">
-        <div className="text-xs text-neutral-700 dark:text-neutral-300">
-          <strong>Fixed hours: {hours.toFixed(2)}h</strong>
-          {leave > 0 && <span className="text-neutral-500"> · {fmt(regular)} regular + {fmt(leave)} leave</span>}
-        </div>
-        {editor && (
-          <div className="text-[11px] text-neutral-400 mt-0.5">
-            Edited by {editor}{row.editedAt ? ` on ${formatDateTime(row.editedAt, companyTimezone || "UTC")}` : ""}
-          </div>
-        )}
-        {row.notes && <div className="text-[11px] text-neutral-400 italic mt-0.5">{row.notes}</div>}
+        <FixedHoursSummary row={row} companyTimezone={companyTimezone} isOpen={canEdit} />
       </td>
       <td className="px-3 py-2.5">
         <span className="font-mono text-sm font-bold text-neutral-800 dark:text-neutral-200">{fmt(hours)}h</span>
       </td>
       <td className="px-3 py-2.5 w-72">
-        <div className="flex items-center justify-end gap-2">
+        <div className="flex items-center justify-end gap-2 flex-wrap">
           <span className="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-600 border border-emerald-200"><Check className="w-3 h-3" /> Approved</span>
+          {canEdit && manual && onUseCalculated && (
+            <ActionBtn color="neutral" icon={RotateCcw} label={autoBusy ? "Switching…" : "Use calculated hours"} disabled={autoBusy} onClick={(e) => { e.stopPropagation(); onUseCalculated(row); }} />
+          )}
           {canEdit && <ActionBtn color="neutral" icon={Pencil} label="Edit" onClick={(e) => { e.stopPropagation(); onEdit(row); }} />}
         </div>
       </td>
@@ -1000,7 +1073,7 @@ const FixedHoursRow = ({ row, canEdit, onEdit, companyTimezone }) => {
 };
 
 /** OT block row — rendered after the last punch row for a given date (B&C), or as a period summary (DayCare) */
-const OTBlockRow = ({ block, onOTBlock, localOTBlockStatus, threshold, isCutoffBasis }) => {
+const OTBlockRow = ({ block, onOTBlock, localOTBlockStatus, threshold, isCutoffBasis, canReset = false }) => {
   const [expanded, setExpanded] = useState(false);
   const status    = localOTBlockStatus[block.id] || block.status;
   // BB-089 rework: SV blocks hold off-day OT only (no threshold) and are approvable like any other
@@ -1063,6 +1136,12 @@ const OTBlockRow = ({ block, onOTBlock, localOTBlockStatus, threshold, isCutoffB
               <ActionBtn color="red"    icon={X}    label="Exclude"    onClick={() => onOTBlock(block.id, "exclude")} />
             </div>
           )}
+          {/* BB-121: a decided OT block can go back to pending (open periods only) */}
+          {!isPending && canReset && (
+            <div className="flex items-center justify-end gap-1.5">
+              <ActionBtn color="neutral" icon={RotateCcw} label="Reset OT" onClick={() => onOTBlock(block.id, "reset")} />
+            </div>
+          )}
         </td>
       </tr>
       {expanded && hasBreakdown && (
@@ -1110,7 +1189,7 @@ const OTBlockRow = ({ block, onOTBlock, localOTBlockStatus, threshold, isCutoffB
 };
 
 /** Employee card */
-const EmployeeCard = ({ emp, expanded, onToggle, onApprove, onApproveOT, onApproveSchedule, onApproveRaw, onEdit, onExclude, onConflict, onBulkApproveRaw, onBulkApproveSchedule, onOTBlock, localOTBlockStatus, companyTimezone, dailyOtThresholdHours, cutoffOtThresholdHours, otBasis, onReset, onSetPunchType, trainingDates, refreshingOT, cutoffStatus, onEditFixedHours }) => {
+const EmployeeCard = ({ emp, expanded, onToggle, onApprove, onApproveOT, onApproveSchedule, onApproveRaw, onEdit, onExclude, onConflict, onBulkApproveRaw, onBulkApproveSchedule, onOTBlock, localOTBlockStatus, companyTimezone, dailyOtThresholdHours, cutoffOtThresholdHours, otBasis, onReset, onSetPunchType, trainingDates, refreshingOT, cutoffStatus, onEditFixedHours, onUseCalculatedFixedHours, fixedHoursAutoId }) => {
   const isCutoffBasis = otBasis === "cutoff";
 
   // BB-096: opening this card closes the previously open one, which can shift the page.
@@ -1266,6 +1345,8 @@ const EmployeeCard = ({ emp, expanded, onToggle, onApprove, onApproveOT, onAppro
                       row={emp.fixedHours}
                       canEdit={cutoffStatus === "open"}
                       onEdit={onEditFixedHours}
+                      onUseCalculated={onUseCalculatedFixedHours}
+                      autoBusy={fixedHoursAutoId === emp.fixedHours.id}
                       companyTimezone={companyTimezone}
                     />
                   )}
@@ -1283,7 +1364,7 @@ const EmployeeCard = ({ emp, expanded, onToggle, onApprove, onApproveOT, onAppro
                     // Training Day sub-header — non-driver employees only; skip absent and driver_group rows
                     const showTrainingHeader =
                       !emp.isDriver &&
-                      isFirstForDate &&
+                      (isFirstForDate || emp.records[idx - 1]?.holidayLeave) &&
                       rec.type !== "absent" &&
                       rec.type !== "driver_group" &&
                       recDate && recDate !== "—";
@@ -1349,6 +1430,7 @@ const EmployeeCard = ({ emp, expanded, onToggle, onApprove, onApproveOT, onAppro
                             onOTBlock={onOTBlock}
                             localOTBlockStatus={localOTBlockStatus}
                             threshold={dailyOtThresholdHours}
+                            canReset={cutoffStatus === "open"}
                           />
                         )}
                       </React.Fragment>
@@ -1361,6 +1443,7 @@ const EmployeeCard = ({ emp, expanded, onToggle, onApprove, onApproveOT, onAppro
                       localOTBlockStatus={localOTBlockStatus}
                       threshold={cutoffOtThresholdHours ?? dailyOtThresholdHours}
                       isCutoffBasis
+                      canReset={cutoffStatus === "open"}
                     />
                   )}
                 </tbody>
@@ -1386,7 +1469,7 @@ const EmployeeCard = ({ emp, expanded, onToggle, onApprove, onApproveOT, onAppro
                 <div className="text-right">
                   <div className="text-[10px] text-neutral-400 font-semibold uppercase tracking-wide">Total Payable</div>
                   <div className="text-lg font-extrabold font-mono text-neutral-800 dark:text-neutral-200">{parseFloat(emp.totalHours).toFixed(2).replace(/\.?0+$/, "")}h</div>
-                  <div className="text-[10px] text-neutral-400">{parseFloat(emp.punchHours).toFixed(2).replace(/\.?0+$/, "")}h {emp.fixedHours ? "regular" : "punch"}{emp.fixedHours && emp.otHours > 0 ? ` · ${parseFloat(emp.otHours).toFixed(2).replace(/\.?0+$/, "")}h OT` : ""} · {parseFloat(emp.leaveHours).toFixed(2).replace(/\.?0+$/, "")}h leave</div>
+                  <div className="text-[10px] text-neutral-400">{parseFloat(emp.punchHours).toFixed(2).replace(/\.?0+$/, "")}h {emp.fixedHours ? "regular" : "punch"}{emp.fixedHours && emp.otHours > 0 ? ` · ${parseFloat(emp.otHours).toFixed(2).replace(/\.?0+$/, "")}h OT` : ""} · {parseFloat(emp.leaveHours).toFixed(2).replace(/\.?0+$/, "")}h leave{emp.holidayLeaveHours > 0 && <span title="Paid Holiday Leave. Not part of OT: OT counts worked hours only."> · Holiday Leave {fmtHLHours(emp.holidayLeaveHours)}</span>}</div>
                 </div>
               </div>
             </div>
@@ -1514,6 +1597,8 @@ export default function CutoffReview({ cutoffId }) {
     confirmExclude,
     openFixedHoursEdit,
     confirmFixedHoursEdit,
+    applyCalculatedFixedHours,
+    fixedHoursAutoId,
     doBulkApprove,
     doBulkApproveRaw,
     requestApproveRaw,
@@ -1599,37 +1684,41 @@ export default function CutoffReview({ cutoffId }) {
               animate={{ opacity: 1, y: 0 }}
               transition={{ delay: i * 0.04 }}
             >
-              <EmployeeCard
-                emp={emp}
-                expanded={openEmpId === emp.id}
-                onToggle={() => setOpenEmpId((cur) => (cur === emp.id ? null : emp.id))}
-                onApprove={(id) => doApprove(id)}
-                onApproveOT={(id) => doApprove(id, { withOT: true })}
-                onApproveSchedule={handleApproveSchedule}
-                onApproveRaw={requestApproveRaw}
-                onEdit={(rec) => {
-                  setEditModal({ rec });
-                  setEditedClockIn(rec.rawTimeIn ? toCompanyTzInput(rec.rawTimeIn, companyTimezone) : "");
-                  setEditedClockOut(rec.rawTimeOut ? toCompanyTzInput(rec.rawTimeOut, companyTimezone) : "");
-                  setEditNotes("");
-                }}
-                onExclude={(id) => setExcludeModal({ recId: id })}
-                onConflict={doConflict}
-                onBulkApproveRaw={requestBulkApproveRaw}
-                onBulkApproveSchedule={doBulkApproveSchedule}
-                cutoffStatus={cutoff?.status || "open"}
-                onEditFixedHours={openFixedHoursEdit}
-                onOTBlock={doOTBlock}
-                localOTBlockStatus={localOTBlockStatus}
-                companyTimezone={companyTimezone}
-                dailyOtThresholdHours={dailyOtThresholdHours}
-                cutoffOtThresholdHours={cutoffOtThresholdHours}
-                otBasis={otBasis}
-                onReset={doReset}
-                onSetPunchType={doSetPunchType}
-                trainingDates={trainingDates}
-                refreshingOT={refreshingOT}
-              />
+              <ReportCtx.Provider value={{ cutoffId, empName: emp.name }}>
+                <EmployeeCard
+                  emp={emp}
+                  expanded={openEmpId === emp.id}
+                  onToggle={() => setOpenEmpId((cur) => (cur === emp.id ? null : emp.id))}
+                  onApprove={(id) => doApprove(id)}
+                  onApproveOT={(id) => doApprove(id, { withOT: true })}
+                  onApproveSchedule={handleApproveSchedule}
+                  onApproveRaw={requestApproveRaw}
+                  onEdit={(rec) => {
+                    setEditModal({ rec });
+                    setEditedClockIn(rec.rawTimeIn ? toCompanyTzInput(rec.rawTimeIn, companyTimezone) : "");
+                    setEditedClockOut(rec.rawTimeOut ? toCompanyTzInput(rec.rawTimeOut, companyTimezone) : "");
+                    setEditNotes("");
+                  }}
+                  onExclude={(id) => setExcludeModal({ recId: id })}
+                  onConflict={doConflict}
+                  onBulkApproveRaw={requestBulkApproveRaw}
+                  onBulkApproveSchedule={doBulkApproveSchedule}
+                  cutoffStatus={cutoff?.status || "open"}
+                  onEditFixedHours={openFixedHoursEdit}
+                  onUseCalculatedFixedHours={applyCalculatedFixedHours}
+                  fixedHoursAutoId={fixedHoursAutoId}
+                  onOTBlock={doOTBlock}
+                  localOTBlockStatus={localOTBlockStatus}
+                  companyTimezone={companyTimezone}
+                  dailyOtThresholdHours={dailyOtThresholdHours}
+                  cutoffOtThresholdHours={cutoffOtThresholdHours}
+                  otBasis={otBasis}
+                  onReset={doReset}
+                  onSetPunchType={doSetPunchType}
+                  trainingDates={trainingDates}
+                  refreshingOT={refreshingOT}
+                />
+              </ReportCtx.Provider>
             </motion.div>
           ))
         )}

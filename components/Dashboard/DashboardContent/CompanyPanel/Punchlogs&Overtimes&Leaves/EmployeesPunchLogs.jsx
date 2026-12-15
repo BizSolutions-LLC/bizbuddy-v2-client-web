@@ -817,15 +817,26 @@ const DriverAideBreakdown = ({ log, companyTimezone }) => {
     ? new Date(regularShiftEntry.shift.startTime).getUTCHours() * 60 + new Date(regularShiftEntry.shift.startTime).getUTCMinutes()
     : null;
   const timeInLocalMins    = log.timeIn ? toLocalMinutes(log.timeIn, companyTimezone) : null;
-  const preScheduleGapMins = (schedStartMins != null && timeInLocalMins != null && timeInLocalMins < schedStartMins)
-    ? schedStartMins - timeInLocalMins
-    : 0;
   const driverPMShiftEntry = log.scheduleList?.find((s) => s.shift?.shiftName?.toLowerCase().includes("pm"));
   const driverPMEndStr     = driverPMShiftEntry?.shift?.endTime ? fmtUTCTime(driverPMShiftEntry.shift.endTime) : null;
   // \bam\b so "Driver/Aide AM Shift" matches without catching names that merely contain "am"
   const driverAMShiftEntry = log.scheduleList?.find((s) => /\bam\b/.test(s.shift?.shiftName?.toLowerCase() ?? ""));
   const driverAMStartStr   = driverAMShiftEntry?.shift?.startTime ? fmtUTCTime(driverAMShiftEntry.shift.startTime) : null;
   const driverAMEndStr     = driverAMShiftEntry?.shift?.endTime   ? fmtUTCTime(driverAMShiftEntry.shift.endTime)   : null;
+
+  // BB-121 item 10: on a full-day or AM-only Driver/Aide punch the paid day starts at the Driver AM
+  // window, so the early clock-in is measured to it ("15 min before the Driver AM window (06:45 AM)").
+  // PM-only punches still measure to the Regular start. No AM shift on file → no sentence rather than
+  // a wrong one measured to Regular.
+  const measureToAM    = !!(log.isDA || log.isDA_AM);
+  const amStartMins    = driverAMShiftEntry?.shift?.startTime
+    ? new Date(driverAMShiftEntry.shift.startTime).getUTCHours() * 60 + new Date(driverAMShiftEntry.shift.startTime).getUTCMinutes()
+    : null;
+  const earlyRefMins   = measureToAM ? amStartMins : schedStartMins;
+  const earlyRefStr    = measureToAM ? driverAMStartStr : schedStartStr;
+  const earlyGapMins   = (earlyRefMins != null && timeInLocalMins != null && timeInLocalMins < earlyRefMins)
+    ? earlyRefMins - timeInLocalMins
+    : 0;
 
   // BB-092 follow-up: which segment(s) the punched lunch was deducted from
   const lunchAttribution = computeLunchAttribution(log, [
@@ -837,9 +848,11 @@ const DriverAideBreakdown = ({ log, companyTimezone }) => {
   return (
     <div className="space-y-2 text-sm">
       {/* Pre-schedule gap note */}
-      {preScheduleGapMins > 0 && schedStartStr && (
+      {earlyGapMins > 0 && earlyRefStr && (
         <p className="text-xs text-muted-foreground mb-2">
-          Clock-in {safeTime(log.timeIn, companyTimezone)} · {preScheduleGapMins} min before schedule ({schedStartStr}), excluded
+          {measureToAM
+            ? <>Clock-in {safeTime(log.timeIn, companyTimezone)} · {earlyGapMins} min before the Driver AM window ({earlyRefStr}), not paid</>
+            : <>Clock-in {safeTime(log.timeIn, companyTimezone)} · {earlyGapMins} min before schedule ({earlyRefStr}), excluded</>}
         </p>
       )}
       {/* AM row — only for DRIVER_AIDE and DRIVER_AIDE_AM */}
@@ -1377,6 +1390,9 @@ export default function EmployeesPunchLogs() {
   // BB-162: company setting "Driver/Aide punch types" (off by default, on for PadPro).
   // Off → no new Driver/Aide punch types; old ones still display as before.
   const [driverAideOn, setDriverAideOn] = useState(false);
+  // An old Driver/Aide punch was loaded → its types stay in the Punch Type filter even when the setting is
+  // off. Kept once seen, so filtering by Regular doesn't take the options away.
+  const [seenDriverAide, setSeenDriverAide] = useState(false);
   const [cutoffPeriods,    setCutoffPeriods]    = useState([]);
   const [selectedCutoffId, setSelectedCutoffId] = useState("all");
 
@@ -1742,6 +1758,7 @@ export default function EmployeesPunchLogs() {
         setTotalRows(tlJ.meta?.total || enriched.length);
         setListMeta(tlJ.meta || null);
         setTimelogs(enriched);
+        if (enriched.some((t) => t.isAnyDA)) setSeenDriverAide(true);
       } catch (err) { toast.error(err.message); }
       setLoading(false);
     },
@@ -2125,9 +2142,13 @@ export default function EmployeesPunchLogs() {
                   <SelectContent>
                     <SelectItem value="all">All types</SelectItem>
                     <SelectItem value="REGULAR">Regular</SelectItem>
-                    <SelectItem value="DRIVER_AIDE">Driver / Aide</SelectItem>
-                    <SelectItem value="DRIVER_AIDE_AM">Driver AM</SelectItem>
-                    <SelectItem value="DRIVER_AIDE_PM">Driver PM</SelectItem>
+                    {(driverAideOn || seenDriverAide || filters.punchType.startsWith("DRIVER_AIDE")) && (
+                      <>
+                        <SelectItem value="DRIVER_AIDE">Driver / Aide</SelectItem>
+                        <SelectItem value="DRIVER_AIDE_AM">Driver AM</SelectItem>
+                        <SelectItem value="DRIVER_AIDE_PM">Driver PM</SelectItem>
+                      </>
+                    )}
                     <SelectItem value="TRAINING">Training</SelectItem>
                   </SelectContent>
                 </Select>
@@ -2330,7 +2351,7 @@ export default function EmployeesPunchLogs() {
             <CardTitle className="flex items-center gap-2">
               <div className="p-2 rounded-xl bg-orange-500 text-white shadow-lg"><Clock className="h-4 w-4" /></div>
               Punch Logs
-              {isDayCare && (
+              {isDayCare && driverAideOn && (
                 <span className="text-xs font-normal text-muted-foreground flex items-center gap-1 ml-2">
                   <Car className="h-3 w-3 text-blue-500" />Driver/Aide: 1.25 AM + 5.5 Regular + PM (derived)
                 </span>

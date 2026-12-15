@@ -192,7 +192,121 @@ const fmtShiftTime = (d) => {
   return new Date(d).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "UTC" });
 };
 
+/**
+ * BB-121: a shift ({ startTime, endTime "HH:mm", timeZone, crossesMidnight }) placed on the punch's
+ * day in the shift's own zone. Returns { startIso, endIso, text, zoneText } where text is in the
+ * company zone and zoneText is the shift's own times (only when its zone differs), or null.
+ */
+const shiftWindowFor = (shift, punchInIso, companyTz) => {
+  if (!shift || !punchInIso || !/^\d{1,2}:\d{2}$/.test(shift.startTime || "") || !/^\d{1,2}:\d{2}$/.test(shift.endTime || "")) return null;
+  const zone = shift.timeZone || companyTz || "UTC";
+  const pad = (t) => t.padStart(5, "0");
+  const day = new Date(punchInIso).toLocaleDateString("en-CA", { timeZone: zone });
+  const startIso = fromCompanyTzInput(`${day}T${pad(shift.startTime)}`, zone);
+  let endIso = fromCompanyTzInput(`${day}T${pad(shift.endTime)}`, zone);
+  if (shift.crossesMidnight || new Date(endIso) <= new Date(startIso)) {
+    const [y, m, d] = day.split("-").map(Number);
+    const next = new Date(Date.UTC(y, m - 1, d + 1, 12)).toISOString().slice(0, 10);
+    endIso = fromCompanyTzInput(`${next}T${pad(shift.endTime)}`, zone);
+  }
+  const t = (iso, z) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: z || undefined });
+  const otherZone = companyTz && zone !== companyTz;
+  return {
+    startIso,
+    endIso,
+    text: `${t(startIso, companyTz)} – ${t(endIso, companyTz)}`,
+    zoneText: otherZone ? `${fmtShiftTime(shift.startTime)} – ${fmtShiftTime(shift.endTime)} ${zone.split("/").pop().replace(/_/g, " ")} time` : null,
+  };
+};
+
+/**
+ * BB-121 / BB-112: what "Report a problem" puts in the Send Feedback panel — category Bug,
+ * title "Cutoff · {employee} · {date}", and a description that starts with the ids and what
+ * the page showed (one block per row), then an empty line for the sender's words.
+ * rows: [{ timeLogId, approvalId, hours, status, label? }]
+ */
+const STATUS_WORD = { approved: "Approved", excluded: "Excluded", resolved: "Resolved" };
+const buildCutoffReport = ({ cutoffId, empName, dateLabel, rows = [] }) => {
+  const lines = [`cutoffPeriodId: ${cutoffId || "—"}`];
+  rows.forEach((r) => {
+    lines.push(`timeLogId: ${r.timeLogId || "—"} (approvalId: ${r.approvalId || "—"})${r.label ? ` · ${r.label}` : ""}`);
+    lines.push(`Shown: ${parseFloat((Number(r.hours) || 0).toFixed(2))}h, ${STATUS_WORD[r.status] || "Pending"}`);
+  });
+  lines.push("", "");
+  return {
+    category: "bug",
+    title: `Cutoff · ${empName || "Employee"} · ${dateLabel || "—"}`,
+    description: lines.join("\n"),
+  };
+};
+
 /** Returns [{isoDate, label}] for every day from periodStart to periodEnd (inclusive), labels in company timezone. */
+// BB-169: one person's applied Holiday Leave from GET /approvals `holidayLeave`, by YYYY-MM-DD
+export const holidayLeaveByIso = (rows, userId) => {
+  const out = {};
+  for (const g of rows || []) if (g?.userId === userId && g.date) out[String(g.date).slice(0, 10)] = g;
+  return out;
+};
+export const fmtHLHours = (h) => `${parseFloat(Number(h || 0).toFixed(2))}h`;
+
+// BB-168: a leave that covers only the part of the shift not worked — `partOfDay = { window, hours }`
+// (window is null after an automatic shortening).
+
+/** BB-168 (4c): the leave's time blocks, one string each (the server sends them comma-separated) */
+export function partOfDayBlocks(pod) {
+  const w = pod?.window;
+  if (!w) return [];
+  return typeof w === "string" ? w.split(",").map((x) => x.trim()).filter(Boolean) : [`${w.start ?? ""} – ${w.end ?? ""}`];
+}
+
+/** BB-168 (4c): the short form. One block → "10:00 AM – 2:45 PM · 4.75h"; several → "9.91h" (times are in Covers) */
+export function partOfDayShort(pod) {
+  if (!pod) return "";
+  const blocks = partOfDayBlocks(pod);
+  if (pod.hours == null) return blocks.length === 1 ? blocks[0] : blocks.length ? `${blocks.length} time blocks` : "rest of the shift";
+  return blocks.length === 1 ? `${blocks[0]} · ${fmtHLHours(pod.hours)}` : fmtHLHours(pod.hours);
+}
+
+// ── BB-168 (4b / 4d): a shift partly or fully on approved leave ──
+// `onLeave` (availableShifts[], segmentOnLeave) = null | { workedStart, workedEnd, workedHours }.
+// Scheduled pays only the worked part; with nothing worked the server refuses it (SHIFT_ON_LEAVE).
+export const fullyOnLeave = (onLeave) => !!onLeave && !(Number(onLeave.workedHours) > 0);
+export const SHIFT_ON_LEAVE_MSG = "This shift is already paid by approved leave. Use Raw, or Exclude the punch.";
+
+/** Line under a shift in the pickers; null on a normal shift */
+export const shiftLeaveNote = (shift) => {
+  if (!shift?.onLeave) return null;
+  return fullyOnLeave(shift.onLeave)
+    ? "On leave · already paid"
+    : `Pays ${fmtHLHours(shift.onLeave.workedHours)} worked · the leave pays the rest`;
+};
+
+/**
+ * What Scheduled can be approved against:
+ *   blocked — every shift (or the segment) is fully on leave: Scheduled is disabled
+ *   sole    — leave ruled out the other shifts, so the one left is sent without asking (null otherwise)
+ */
+export function schedulePick(rec) {
+  if (rec?.segmentType != null) return { blocked: fullyOnLeave(rec.segmentOnLeave), sole: null };
+  const shifts = rec?.availableShifts || [];
+  const open = shifts.filter((s) => !fullyOnLeave(s.onLeave));
+  return {
+    blocked: shifts.length > 0 && open.length === 0,
+    sole: open.length === 1 && shifts.some((s) => s.onLeave) ? open[0] : null,
+  };
+}
+
+/** The shift a regular punch is shown against on a day with several: the only one left after leave (while
+ *  pending), else the server's best match. Null on a one-shift day or when nothing matches. */
+export function shownShiftOf(rec) {
+  const shifts = rec?.availableShifts || [];
+  if (shifts.length < 2) return null;
+  const { sole } = schedulePick(rec);
+  if (sole && !rec.localStatus) return sole;
+  const sug = rec.suggestedShift;
+  return sug ? { ...sug, onLeave: shifts.find((s) => s.id === sug.id)?.onLeave ?? sug.onLeave ?? null } : null;
+}
+
 const enumeratePeriodDays = (periodStart, periodEnd, tz = "UTC") => {
   if (!periodStart || !periodEnd) return [];
   const [sy, sm, sd] = periodStart.slice(0, 10).split("-").map(Number);
@@ -248,6 +362,8 @@ const SHOW_AUTO_CLOCKOUT_TAG = true;
 function collectBulkApprovable(emp, requiredAction) {
   const isApprovable = (r) =>
     !r.localStatus &&
+    // BB-168: a punch whose shifts are all on leave can't go Scheduled (SHIFT_ON_LEAVE)
+    !(requiredAction === "approve-schedule" && r.segmentType == null && r.scheduleBlocked) &&
     r.actions?.includes(requiredAction) &&
     !["conflict", "unscheduled"].includes(r.type);
   const out = [];
@@ -291,7 +407,10 @@ function buildShiftMap(rawLogs) {
   const map = {};
   (rawLogs || []).forEach((t) => {
     const list = t.userShifts?.length ? t.userShifts : t.userShift ? [t.userShift] : [];
-    const us = list.find((x) => x?.shift?.shiftName?.toLowerCase().includes("regular")) || list.find((x) => x?.shift?.startTime) || null;
+    // BB-168: `userShift` is the shift the punch matches. Driver/Aide days keep their regular shift first.
+    const isDA = String(t.punchType || "").startsWith("DRIVER_AIDE");
+    const us = (!isDA && t.userShift?.shift?.startTime ? t.userShift : null)
+      || list.find((x) => x?.shift?.shiftName?.toLowerCase().includes("regular")) || list.find((x) => x?.shift?.startTime) || null;
     const start = us?.customStartTime || us?.shift?.startTime;
     const end   = us?.customEndTime   || us?.shift?.endTime;
     // BB-121: the shift's own zone (e.g. Manila shifts in an LA company) + overnight flag, when the server sends them
@@ -315,6 +434,8 @@ export {
   toCompanyTzInput,
   fromCompanyTzInput,
   fmtShiftTime,
+  shiftWindowFor,
+  buildCutoffReport,
   enumeratePeriodDays,
   dateOnlyToLabel,
   resolveLeavePayStatus,
@@ -328,8 +449,11 @@ export {
 // ─────────────────────────────────────────────────────────────────────────────
 // DATA + ACTIONS HOOK
 // ─────────────────────────────────────────────────────────────────────────────
-export function useCutoffReview(cutoffId) {
+// BB-121 item 11: `lightRefresh` (Calendar) — after an action reload only /approvals; /timelogs (shift map +
+// unsynced punches) doesn't change on an approval, so the last copy is reused. The List keeps the full reload.
+export function useCutoffReview(cutoffId, { lightRefresh = false } = {}) {
   const { token } = useAuthStore();
+  const rawLogsRef = useRef(null); // last GET /timelogs answer (data array), reused by a light refresh
   const router = useRouter();
 
   // BB-141: face photos per punch (timeLogId). Reloaded with the page and after approve / reset.
@@ -349,6 +473,7 @@ export function useCutoffReview(cutoffId) {
   const [dailyOtThresholdHours,  setDailyOtThresholdHours]  = useState(8);
   const [cutoffOtThresholdHours, setCutoffOtThresholdHours] = useState(null);
   const [fixedHoursRows,         setFixedHoursRows]         = useState([]); // BB-089: GET /approvals `fixedHours`
+  const [holidayLeave,           setHolidayLeave]           = useState([]); // BB-169: GET /approvals `holidayLeave`
   // BB-161: OT approval mode ({ enabled, mode: "pre"|"post" }) + the period's pending/approved OT requests
   const [otPreApproval,          setOtPreApproval]          = useState(null);
   const [otRequests,             setOtRequests]             = useState([]);
@@ -456,14 +581,17 @@ export function useCutoffReview(cutoffId) {
       setCompanyTimezone(tz);
       setIsBNC(isBNCLocal);
       setLeaveConflictAutoRevert(settingsData.data?.leaveConflictAutoRevert === true);
-      setGracePeriodMinutes(settingsData.data?.gracePeriodMinutes ?? null);
+      // BB-121: the grace the approval will really apply (0 = off) comes with /approvals (graceRules);
+      // the company settings are the fallback for an older server.
+      setGracePeriodMinutes(approvalsData.graceRules?.lateGraceMinutes ?? settingsData.data?.gracePeriodMinutes ?? null);
       setEarlyClockInGraceMinutes(settingsData.data?.earlyClockInGraceMinutes ?? null);
-      setEarlyClockOutGraceMinutes(settingsData.data?.earlyClockOutGraceMinutes ?? null);
+      setEarlyClockOutGraceMinutes(approvalsData.graceRules?.earlyOutGraceMinutes ?? settingsData.data?.earlyClockOutGraceMinutes ?? null);
       setOtBasis(approvalsData.otBasis || null);
       setOTBlocks(approvalsData.otBlocks || []);
       setOtPreApproval(approvalsData.otPreApproval || null); // BB-161
       setOtRequests(approvalsData.otRequests || []);
       setFixedHoursRows(approvalsData.fixedHours || []);
+      setHolidayLeave(approvalsData.holidayLeave || []); // BB-169
       setDailyOtThresholdHours(approvalsData.dailyOtThresholdHours ?? 8);
       setCutoffOtThresholdHours(approvalsData.cutoffOtThresholdHours ?? null);
 
@@ -479,7 +607,7 @@ export function useCutoffReview(cutoffId) {
           `${process.env.NEXT_PUBLIC_API_URL}/api/timelogs?${rlParams}`,
           { headers: { Authorization: `Bearer ${token}` } }
         );
-        if (rlRes.ok) rawLogsData = await rlRes.json();
+        if (rlRes.ok) { rawLogsData = await rlRes.json(); rawLogsRef.current = rawLogsData.data || []; }
       }
 
       setShiftByTimeLog(buildShiftMap(rawLogsData.data));
@@ -566,7 +694,8 @@ export function useCutoffReview(cutoffId) {
           segmentType:  null,
           date:         dateOnlyToLabel(leaveRow.leaveDate, tz),
           type:         "leave",
-          detail:       `${escapeHtml(leaveRow.leave.leaveType)} — <strong>Approved</strong>`,
+          detail:       `${escapeHtml(leaveRow.leave.leaveType)} — <strong>Approved</strong>${leaveRow.partOfDay ? ` · ${escapeHtml(partOfDayShort(leaveRow.partOfDay))}` : ""}`,
+          partOfDay:    leaveRow.partOfDay || null, // BB-168: covers only the time not worked
           tags:         [leavePayTag],
           actions:      ["pre-approved"],
           hours:        leaveScheduledHours,
@@ -637,7 +766,7 @@ export function useCutoffReview(cutoffId) {
 
       setEmployees(Object.values(empMap).map((emp) => ({
         ...emp,
-        records: groupRecordsByDate(emp.records, ps, pe, tz),
+        records: groupRecordsByDate(emp.records, ps, pe, tz, holidayLeaveByIso(approvalsData.holidayLeave, emp.id)),
       })));
       reloadFacePhotos(); // BB-141: not awaited; the rows show icons once it lands
     } catch (err) {
@@ -680,8 +809,12 @@ export function useCutoffReview(cutoffId) {
   // enriched hours only exist after enrichApprovals runs on GET.
   // Keeps approvingIds[recId] active until the GET completes so both the hours skeleton
   // and the actions skeleton hold until the correct data lands.
-  const refreshApprovals = useCallback(async (recId) => {
+  // recId: one id or a list (the Calendar's combined reload); each one's optimistic state is cleared after.
+  // opts.timelogs: false = reuse the last /timelogs answer (default: !lightRefresh, or true with no copy yet).
+  const refreshApprovals = useCallback(async (recId, opts = {}) => {
     if (!token || !cutoffId) return;
+    const ids = Array.isArray(recId) ? recId : recId ? [recId] : [];
+    const withTimelogs = (opts.timelogs ?? !lightRefresh) || !rawLogsRef.current;
     try {
       const ps     = cutoff?.periodStart;
       const pe     = cutoff?.periodEnd;
@@ -693,21 +826,28 @@ export function useCutoffReview(cutoffId) {
       const [approvalsRes, rawLogsRes] = await Promise.all([
         fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/cutoff-periods/${cutoffId}/approvals`,
           { headers: { Authorization: `Bearer ${token}` } }),
-        ps && pe
+        ps && pe && withTimelogs
           ? fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/timelogs?${rlParams}`,
               { headers: { Authorization: `Bearer ${token}` } })
-          : Promise.resolve({ ok: false }),
+          : Promise.resolve({ ok: false, reused: true }),
       ]);
 
       if (!approvalsRes.ok) return;
       const approvalsData = await approvalsRes.json();
-      const rawLogsData   = rawLogsRes.ok ? await rawLogsRes.json() : { data: [] };
-      if (rawLogsRes.ok) setShiftByTimeLog(buildShiftMap(rawLogsData.data));
+      let rawLogsData;
+      if (rawLogsRes.ok) {
+        rawLogsData = await rawLogsRes.json();
+        rawLogsRef.current = rawLogsData.data || [];
+        setShiftByTimeLog(buildShiftMap(rawLogsData.data));
+      } else {
+        rawLogsData = { data: rawLogsRef.current || [] }; // light refresh, or the timelogs call failed
+      }
 
       setOTBlocks(approvalsData.otBlocks || []);
       setOtPreApproval(approvalsData.otPreApproval || null); // BB-161
       setOtRequests(approvalsData.otRequests || []);
       setFixedHoursRows(approvalsData.fixedHours || []);
+      setHolidayLeave(approvalsData.holidayLeave || []); // BB-169
       setDailyOtThresholdHours(approvalsData.dailyOtThresholdHours ?? 8);
       setCutoffOtThresholdHours(approvalsData.cutoffOtThresholdHours ?? null);
 
@@ -777,7 +917,8 @@ export function useCutoffReview(cutoffId) {
           segmentType:    null,
           date:           dateOnlyToLabel(leaveRow.leaveDate, companyTimezone),
           type:           "leave",
-          detail:         `${escapeHtml(leaveRow.leave.leaveType)} — <strong>Approved</strong>`,
+          detail:         `${escapeHtml(leaveRow.leave.leaveType)} — <strong>Approved</strong>${leaveRow.partOfDay ? ` · ${escapeHtml(partOfDayShort(leaveRow.partOfDay))}` : ""}`,
+          partOfDay:      leaveRow.partOfDay || null, // BB-168
           tags:           [leavePayTag],
           actions:        ["pre-approved"],
           hours:          leaveScheduledHours,
@@ -841,20 +982,21 @@ export function useCutoffReview(cutoffId) {
 
       setEmployees(Object.values(empMap).map((emp) => ({
         ...emp,
-        records: groupRecordsByDate(emp.records, ps, pe, companyTimezone),
+        records: groupRecordsByDate(emp.records, ps, pe, companyTimezone, holidayLeaveByIso(approvalsData.holidayLeave, emp.id)),
       })));
 
-      // Server data is now authoritative — clear optimistic overrides for this record
-      setLocalStatus((s) => { const n = { ...s }; delete n[recId]; return n; });
-      setLocalApprovedTimes((s) => { const n = { ...s }; delete n[recId]; return n; });
-      setResetIds((s) => { const n = new Set(s); n.delete(recId); return n; });
+      // Server data is now authoritative — clear optimistic overrides for these records
+      const drop = (s) => { const n = { ...s }; ids.forEach((id) => delete n[id]); return n; };
+      setLocalStatus(drop);
+      setLocalApprovedTimes(drop);
+      setResetIds((s) => { const n = new Set(s); ids.forEach((id) => n.delete(id)); return n; });
       reloadFacePhotos(); // BB-141: approved → photo hidden, reset to pending → viewable again
     } catch {
       // silent — stale data stays; resolves on next full reload
     } finally {
-      setApprovingIds((s) => { const n = new Set(s); n.delete(recId); return n; });
+      setApprovingIds((s) => { const n = new Set(s); ids.forEach((id) => n.delete(id)); return n; });
     }
-  }, [token, cutoffId, companyTimezone, isBNC, cutoff, reloadFacePhotos]);
+  }, [token, cutoffId, companyTimezone, isBNC, cutoff, reloadFacePhotos, lightRefresh]);
 
   // ─────────────────────────────────────────────────────────────────────
   // SYNC — picks up new employees / punch records added after cutoff creation
@@ -929,6 +1071,13 @@ export function useCutoffReview(cutoffId) {
     if (isConflict && approval.leaveRecord) {
       detail = `<strong>Punch:</strong> ${inTime} &rarr; ${outTime} &nbsp;|&nbsp; <strong>Leave:</strong> ${escapeHtml(approval.leaveRecord.leaveType)} (${approval.leaveRecord.status === "reverted" ? "Reverted" : "Approved"})`;
     }
+    // BB-168: the leave covers only the time not worked — no conflict; the punch says what the leave takes
+    const partLeave = !isConflict && approval.leaveRecord?.partOfDay
+      ? { type: approval.leaveRecord.leaveType || "Leave", ...approval.leaveRecord.partOfDay }
+      : null;
+    if (partLeave) {
+      detail += ` &nbsp;|&nbsp; <strong>Leave:</strong> ${escapeHtml(partLeave.type)} · ${escapeHtml(partOfDayShort(partLeave))}`;
+    }
 
     // Tags
     // Resolve shift window for tag tooltips — available here before scheduleInfo block below
@@ -938,11 +1087,21 @@ export function useCutoffReview(cutoffId) {
     const shiftEndStr     = schedShiftEnd   ? fmtShiftTime(schedShiftEnd)   : null;
     const scheduledHrs    = schedule?.scheduledHours || null;
 
+    // BB-168: on a shift with approved leave, the late / early minutes are the leave's: one grey tag, no grace
+    const shiftList = approval.availableShifts || [];
+    const onLeave = isSegment
+      ? approval.segmentOnLeave || null
+      : (shiftList.length === 1 ? shiftList[0] : shownShiftOf({ ...approval, localStatus: approval.status === "pending" ? null : approval.status }))?.onLeave || null;
+    const scheduleBlocked = schedulePick(approval).blocked;
+
     const tags = [];
     if (SHOW_TOO_EARLY_TAG && tl.isTooEarlyPunch) tags.push({ cls: "tooEarly", label: "Too Early" });
-    if (isLate && !tl.isApproved)      tags.push({ cls: "late", label: `${calc.lateMinutes}min late` });
-    if (withinGrace) tags.push({ cls: "snap", label: "Within grace — snaps to schedule" });
-    if (SHOW_LEFT_EARLY_TAG && leftEarly && !tl.isApproved) {
+    if (onLeave && !tl.isApproved && (calc.lateMinutes > 0 || leftEarly)) {
+      tags.push({ cls: "autoDone", label: "Covered by leave", tooltip: "Approved leave covers the part of this shift that wasn't worked." });
+    }
+    if (isLate && !onLeave && !tl.isApproved)      tags.push({ cls: "late", label: `${calc.lateMinutes}min late` });
+    if (withinGrace && !onLeave) tags.push({ cls: "snap", label: "Within grace — snaps to schedule" });
+    if (SHOW_LEFT_EARLY_TAG && leftEarly && !onLeave && !tl.isApproved) {
       const earlyHours = (calc.earlyMinutes / 60).toFixed(1);
       const lines = [`Left ${earlyHours}h (${calc.earlyMinutes} min) before the scheduled shift end.`];
       if (shiftStartStr && shiftEndStr) {
@@ -958,9 +1117,17 @@ export function useCutoffReview(cutoffId) {
     // Daily companies (e.g. BizSolutions) get their OT from the daily OT block row instead,
     // so the punch tag is hidden there to avoid two different OT numbers on one day.
     if (!isBNC && hasOT && otBasis !== "daily") tags.push({ cls: "ot", label: `+${calc.overtimeHours}h OT` });
-    if (calc.willSnapIn)  tags.push({ cls: "snap", label: "Clock-in will snap" });
-    if (calc.willSnapOut) tags.push({ cls: "snap", label: "Clock-out will snap" });
-    if (SHOW_AUTO_CLOCKOUT_TAG && tl.autoClockOut && !tl.isApproved)  tags.push({ cls: "auto", label: "Auto clock-out triggered" });
+    if (calc.willSnapIn && !onLeave)  tags.push({ cls: "snap", label: "Clock-in will snap" });
+    if (calc.willSnapOut && !onLeave) tags.push({ cls: "snap", label: "Clock-out will snap" });
+    // BB-121 item 9: the system closed the punch, so the early minutes aren't time they walked away.
+    // Amber while pending, grey once approved (kept so it's still visible when reviewing later).
+    if (SHOW_AUTO_CLOCKOUT_TAG && tl.autoClockOut) {
+      tags.push({
+        cls: tl.isApproved ? "autoDone" : "autoPending",
+        label: calc.earlyMinutes > 0 ? `Auto clock-out · ${calc.earlyMinutes}m before the shift ended` : "Auto clock-out",
+        tooltip: "Didn't clock out: the system closed the punch. Raw pays only to that time; use Schedule or Edit if they worked to the end.",
+      });
+    }
     if (approval.isDuplicate && !tl.isApproved) tags.push({ cls: "flag", label: "Possible duplicate" });
 
     // Actions — both BNC and DayCare use the four-button model.
@@ -1010,6 +1177,9 @@ export function useCutoffReview(cutoffId) {
     return {
       id:              approval.id,
       timeLogId:       tl.id,
+      partLeave, // BB-168
+      segmentOnLeave: approval.segmentOnLeave || null, // BB-168: Driver/Aide segment with approved leave on it
+      scheduleBlocked, // BB-168: nothing left for Scheduled to pay (the leave pays it all)
       // BB-161: who and which company day, to find the day's OT request (pre-approval rule)
       userId:          approval.userId || tl.userId || tl.user?.id || null,
       dateKey:         tl.timeIn ? new Date(tl.timeIn).toLocaleDateString("en-CA", { timeZone: tz }) : null,
@@ -1022,7 +1192,13 @@ export function useCutoffReview(cutoffId) {
       // How a decided day was approved ("schedule" | "raw" | "edit") and against which shift (multi-shift pick).
       // Older approvals have neither — the page then shows just "Approved".
       approvalMode:    approval.approvalMode || null,
+      // The approval's note — for Edit, the reason given (shown on hover next to "Edit")
+      approvalNotes:   approval.notes || null,
       approvedShift:   approval.approvedShift || null,
+      // BB-121 (server 2026-12-14): the shift this punch most likely belongs to. A hint only —
+      // Scheduled on a multi-shift day still goes through the picker. Null = show nothing.
+      suggestedShift:  approval.suggestedShift || null,
+      suggestedWindow: approval.suggestedShift ? shiftWindowFor(approval.suggestedShift, tl.timeIn, tz) : null,
       // BB-104: only B&C regular punches use the shift picker (DayCare and B&C segments don't)
       noShiftToPick:   isBNC && approval.segmentType == null && !(approval.availableShifts || []).length,
       // BB-104: regular punch with no schedule that day — Approve Raw asks first.
@@ -1051,6 +1227,8 @@ export function useCutoffReview(cutoffId) {
       segmentEndIso:     approval.segmentEnd   || null,
       // BB-121: the punch's lunch ({ start, end, auto, deductible }) — Calendar deducts it like the server (BB-092)
       lunchBreak:        tl.lunchBreak || null,
+      // BB-121: the system closed the punch (employee never clocked out). Calendar flags it, pending or decided.
+      autoClockOut:      !!tl.autoClockOut,
       // BB-121 (server 2026-11-27): unpaid lunch the server takes off on approval — same rule as the punch
       // summary (dept paid / auto deductible / punched / company minimum). Calendar previews use it as-is.
       lunchDeductionMinutes: tl.lunchDeductionMinutes != null ? Number(tl.lunchDeductionMinutes) : null,
@@ -1100,7 +1278,8 @@ export function useCutoffReview(cutoffId) {
   // ─────────────────────────────────────────────────────────────────────
   // RECORD GROUPING — driver segments by date + regular multi-shift by date
   // ─────────────────────────────────────────────────────────────────────
-  function groupRecordsByDate(records, periodStart, periodEnd, tz = "UTC") {
+  // BB-169: hlByIso = { "YYYY-MM-DD": grant } — that person's applied Holiday Leave days
+  function groupRecordsByDate(records, periodStart, periodEnd, tz = "UTC", hlByIso = {}) {
     const PUNCHABLE = new Set(["punch", "unscheduled", "conflict", "approved", "excluded"]);
 
     // Count punchable records per date to know which dates need multi-shift grouping
@@ -1158,7 +1337,15 @@ export function useCutoffReview(cutoffId) {
 
     const result = [];
     for (const { isoDate, label } of allDays) {
-      if (byDate[label]) {
+      // BB-169: a Holiday Leave day is never Absent. Its row is display-only, so it stays an
+      // "absent"-type placeholder (every view already skips those when counting or approving)
+      // carrying `holidayLeave`; with punches that day it sits above them.
+      const hl = hlByIso[isoDate];
+      if (hl) {
+        const withPunch = (byDate[label] || []).some((it) => !["leave", "rest", "absent"].includes(it.type));
+        result.push({ id: `hl-${isoDate}`, type: "absent", holidayLeave: hl, withPunch, date: label, hours: 0, actions: [], localStatus: null, tags: [] });
+        if (byDate[label]) result.push(...byDate[label]);
+      } else if (byDate[label]) {
         result.push(...byDate[label]);
       } else {
         result.push({ id: `absent-${isoDate}`, type: "absent", date: label, hours: 0, actions: [], localStatus: null, tags: [] });
@@ -1230,6 +1417,9 @@ export function useCutoffReview(cutoffId) {
       // approved off-day punches, which carry the same hours. The fixed row counts as one
       // approved item.
       const fixedHours = fixedHoursRows.find((f) => (f.userId || f.user?.id) === emp.id) || null;
+      // BB-169: paid Holiday Leave days. Shown beside the totals, never in OT (OT counts worked hours only)
+      const empHL = holidayLeave.filter((g) => g.userId === emp.id);
+      const hlExtra = { holidayLeave: empHL, holidayLeaveHours: empHL.reduce((t, g) => t + (Number(g.hours) || 0), 0) };
       if (fixedHours) {
         const otHours = empOTBlocks
           .filter((b) => (localOTBlockStatus[b.id] || b.status) === "approved")
@@ -1240,12 +1430,12 @@ export function useCutoffReview(cutoffId) {
           punchHours: Number(fixedHours.regularHours) || 0,
           leaveHours: Number(fixedHours.leaveHours) || 0,
           otHours,
-          otBlocks: empOTBlocks, fixedHours,
+          otBlocks: empOTBlocks, fixedHours, ...hlExtra,
         };
       }
-      return { ...emp, records, approved, pending, unsyncedCount, totalHours: punchHours + leaveHours, punchHours, leaveHours, otBlocks: empOTBlocks, fixedHours: null };
+      return { ...emp, records, approved, pending, unsyncedCount, totalHours: punchHours + leaveHours, punchHours, leaveHours, otBlocks: empOTBlocks, fixedHours: null, ...hlExtra };
     });
-  }, [employees, localStatus, localApprovedTimes, approvingIds, resetIds, otBlocks, localOTBlockStatus, localPunchType, fixedHoursRows]);
+  }, [employees, localStatus, localApprovedTimes, approvingIds, resetIds, otBlocks, localOTBlockStatus, localPunchType, fixedHoursRows, holidayLeave]);
 
   // Dates that have at least one TRAINING punch across all employees — used to show the
   // Training Day badge/toggle on date sub-headers in non-driver employee cards.
@@ -1394,7 +1584,8 @@ export function useCutoffReview(cutoffId) {
   }, [mergedEmployees]);
 
   const doApprove = useCallback(async (recId, options = {}) => {
-    const { withOT = false, approvalMode, shiftId, editedClockIn, editedClockOut, notes, reason } = options;
+    // quiet: the caller shows the error itself (the Edit dialog, under its fields) → rethrown with err.code
+    const { withOT = false, approvalMode, shiftId, editedClockIn, editedClockOut, notes, reason, quiet = false } = options;
     setLocalStatus((s) => ({ ...s, [recId]: "approved" }));
     setApprovingIds((s) => { const n = new Set(s); n.add(recId); return n; });
     if (approvalMode === "schedule" && shiftId) {
@@ -1428,15 +1619,18 @@ export function useCutoffReview(cutoffId) {
       );
       if (!res.ok) {
         // BB-149: show the server's reason as-is (e.g. open training punch refused)
-        let message = "";
+        let message = "", code = null;
         try {
           const j = await res.json();
+          code = j?.code || null;
           // BB-161: the day has a pending OT request; it must be decided first
           message = j?.code === "OT_REQUEST_PENDING"
             ? "This day has a pending OT request. Approve or reject it first, then approve the punch."
-            : j?.message || "";
+            : j?.message || j?.error || "";
         } catch { /* non-JSON body */ }
-        throw new Error(message);
+        const e = new Error(message);
+        e.code = code;
+        throw e;
       }
       // BB-105: no "Approved" toast — the row's status change is confirmation enough.
       // Keep approvingIds active — refreshApprovals clears it once the GET /approvals
@@ -1448,6 +1642,7 @@ export function useCutoffReview(cutoffId) {
       if (approvalMode === "schedule" && shiftId) {
         setUsedShifts((s) => { const n = { ...s }; delete n[recId]; return n; });
       }
+      if (quiet) throw err;
       toast.error(err?.message || "Failed to approve");
     }
   }, [token, cutoffId, findRecord, refreshApprovals]);
@@ -1457,6 +1652,8 @@ export function useCutoffReview(cutoffId) {
     // DayCare regular: the server now sends availableShifts (BB-121) — one shift = no picker,
     // several = picker required (SHIFT_REQUIRED), none = Scheduled refused (NO_SHIFT_FOR_DAY).
     const shifts = rec.availableShifts || [];
+    const { blocked, sole } = schedulePick(rec); // BB-168
+    if (blocked) { toast.warning(SHIFT_ON_LEAVE_MSG); return; }
     if (rec.segmentType !== null || (!isBNC && (!rec.shiftsKnown || shifts.length === 1))) {
       doApprove(rec.id, { approvalMode: "schedule" });
       return;
@@ -1489,7 +1686,13 @@ export function useCutoffReview(cutoffId) {
       }
     }
 
-    setShiftPickerModal({ recId: rec.id, shifts, usedShiftIds, timeIn: rec.timeIn, timeOut: rec.timeOut, rawTimeIn: rec.originalTimeIn || rec.rawTimeIn });
+    // BB-168: leave ruled out the other shifts → nothing to ask
+    if (sole && (sole.onLeave || !usedShiftIds.has(sole.id))) {
+      doApprove(rec.id, { approvalMode: "schedule", shiftId: sole.id });
+      return;
+    }
+
+    setShiftPickerModal({ recId: rec.id, shifts, usedShiftIds, suggestedId: rec.suggestedShift?.id || null, timeIn: rec.timeIn, timeOut: rec.timeOut, rawTimeIn: rec.originalTimeIn || rec.rawTimeIn });
   }, [doApprove, mergedEmployees, localStatus, usedShifts]);
 
   const doConflict = useCallback(async (recId, choice) => {
@@ -1509,7 +1712,11 @@ export function useCutoffReview(cutoffId) {
       // BB-125: the server's message says how many hours were returned (or asks for a
       // manual review if the revert failed) — prefer it over the generic fallback.
       const body = await res.json().catch(() => null);
-      toast.success(body?.message || (choice === "punch" ? "Punch honored — leave day reverted" : "Leave honored — punch excluded"));
+      // BB-168: honoring the punch can shorten the leave day (leaveShortened, keptHours) instead of reverting it
+      const fallback = choice !== "punch" ? "Leave honored — punch excluded"
+        : body?.data?.leaveShortened ? `Punch honored — leave shortened${body.data.keptHours != null ? ` to ${fmtHLHours(body.data.keptHours)}` : ""}`
+        : "Punch honored — leave day reverted";
+      toast.success(body?.message || fallback);
     } catch {
       setLocalStatus((s) => { const n = { ...s }; delete n[recId]; return n; });
       toast.error("Failed to resolve conflict");
@@ -1575,7 +1782,9 @@ export function useCutoffReview(cutoffId) {
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.message || "Failed to update fixed hours");
-      setFixedHoursRows((rows) => rows.map((r) => (r.id === fixedHoursModal.id ? { ...r, ...data.data } : r)));
+      // BB-170: reload instead of merging — the PATCH answer has no `absences` (manual override) and only
+      // the editor's id, so the row would miss "Set by …" until the next load.
+      await refreshApprovals();
       toast.success(data.message || "Fixed hours updated");
       setFixedHoursModal(null);
     } catch (err) {
@@ -1583,7 +1792,32 @@ export function useCutoffReview(cutoffId) {
     } finally {
       setIsSaving(false);
     }
-  }, [token, cutoffId, fixedHoursModal, fixedHoursInput, fixedHoursNotes]);
+  }, [token, cutoffId, fixedHoursModal, fixedHoursInput, fixedHoursNotes, refreshApprovals]);
+
+  // BB-170: drop the manual override — hours go back to the calculated value (flat hours − absent days)
+  const [fixedHoursAutoId, setFixedHoursAutoId] = useState(null);
+  const applyCalculatedFixedHours = useCallback(async (row) => {
+    if (!row?.id || fixedHoursAutoId) return;
+    setFixedHoursAutoId(row.id);
+    try {
+      const res = await fetch(
+        `${process.env.NEXT_PUBLIC_API_URL}/api/cutoff-periods/${cutoffId}/fixed-hours/${row.id}`,
+        {
+          method: "PATCH",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ auto: true }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || "");
+      await refreshApprovals();
+      toast.success(data.message || "Fixed hours set back to the calculated value.");
+    } catch (err) {
+      toast.error(err.message || "Couldn't switch back to the calculated hours");
+    } finally {
+      setFixedHoursAutoId(null);
+    }
+  }, [token, cutoffId, fixedHoursAutoId, refreshApprovals]);
 
   const doBulkApprove = useCallback(async (empId, approvalMode) => {
     const emp = mergedEmployees.find((e) => e.id === empId);
@@ -1687,8 +1921,13 @@ export function useCutoffReview(cutoffId) {
   };
   const doBulkApproveSchedule = useCallback((empId) => doBulkApprove(empId, "schedule"), [doBulkApprove]);
 
+  const localOTRef = useRef(localOTBlockStatus);
+  localOTRef.current = localOTBlockStatus;
+  // action: "approve" | "exclude" | "reset" (BB-121: reset puts a decided block back to pending)
   const doOTBlock = useCallback(async (blockId, action) => {
-    setLocalOTBlockStatus((s) => ({ ...s, [blockId]: action === "approve" ? "approved" : "excluded" }));
+    const nextStatus = action === "approve" ? "approved" : action === "reset" ? "pending" : "excluded";
+    const before = localOTRef.current[blockId]; // to put back if the request fails
+    setLocalOTBlockStatus((s) => ({ ...s, [blockId]: nextStatus }));
     try {
       const res = await fetch(
         `${process.env.NEXT_PUBLIC_API_URL}/api/cutoff-periods/${cutoffId}/ot-blocks/${blockId}`,
@@ -1698,13 +1937,17 @@ export function useCutoffReview(cutoffId) {
           body: JSON.stringify({ action }),
         }
       );
-      if (!res.ok) throw new Error();
-      toast.success(action === "approve" ? "OT block approved" : "OT block excluded");
-    } catch {
-      setLocalOTBlockStatus((s) => { const n = { ...s }; delete n[blockId]; return n; });
-      toast.error(`Failed to ${action} OT block`);
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.message || "");
+      }
+      toast.success(action === "approve" ? "OT block approved" : action === "reset" ? "OT back to pending" : "OT block excluded");
+      if (action === "reset") refreshOTBlocks(); // the block's approver / note are cleared on the server
+    } catch (err) {
+      setLocalOTBlockStatus((s) => { const n = { ...s }; if (before) n[blockId] = before; else delete n[blockId]; return n; });
+      toast.error(err.message || (action === "reset" ? "Couldn't reset the OT" : `Failed to ${action} OT block`));
     }
-  }, [token, cutoffId]);
+  }, [token, cutoffId, refreshOTBlocks]);
 
   const doReset = useCallback(async (recId) => {
     setResetIds((s) => new Set([...s, recId]));
@@ -1899,6 +2142,7 @@ export function useCutoffReview(cutoffId) {
     setCutoffOtThresholdHours,
     fixedHoursRows,
     setFixedHoursRows,
+    holidayLeave,       // BB-169
     gracePeriodMinutes,
     earlyClockInGraceMinutes,
     earlyClockOutGraceMinutes,
@@ -1986,6 +2230,8 @@ export function useCutoffReview(cutoffId) {
     confirmExclude,
     openFixedHoursEdit,
     confirmFixedHoursEdit,
+    applyCalculatedFixedHours,
+    fixedHoursAutoId,
     doBulkApprove,
     doBulkApproveRaw,
     requestApproveRaw,
@@ -2067,6 +2313,80 @@ export function SyncOverlay({ syncing }) {
 // DIALOGS — Edit, Exclude, Fixed hours, Training day, Shift picker, Raw confirm, Finalize
 // ─────────────────────────────────────────────────────────────────────────────
 // skip: dialogs a page renders itself (Calendar page: ["exclude"])
+// ─────────────────────────────────────────────────────────────────────────────
+// BB-170: fixed-hours summary (List row + Calendar card). Flat hours are a cap; each absent rostered
+// day comes off. `absences` is null on locked / processed cutoffs (and on a server before BB-170):
+// then only the stored hours show, as before.
+// ─────────────────────────────────────────────────────────────────────────────
+const fhNum = (n) => parseFloat(Number(n || 0).toFixed(2)).toString();
+/** "2026-12-11" → "Fri, Dec 11" — a plain date, never shifted by a zone */
+export const fmtPlainDay = (ymd) => (ymd
+  ? new Date(`${String(ymd).slice(0, 10)}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" })
+  : "");
+export const ABSENCE_REASON = { no_punch: "no punch", unpaid_leave: "unpaid leave", partly_unpaid_leave: "partly unpaid leave" };
+
+export function fixedHoursEditor(row) {
+  if (!row?.editedBy) return null;
+  if (typeof row.editedBy === "object") {
+    return `${row.editedBy.profile?.firstName || ""} ${row.editedBy.profile?.lastName || ""}`.trim() || "an admin";
+  }
+  return "an admin";
+}
+
+export function FixedHoursSummary({ row, companyTimezone, isOpen }) {
+  if (!row) return null;
+  const hours   = Number(row.hours) || 0;
+  const leave   = Number(row.leaveHours) || 0;
+  const regular = Number(row.regularHours) || 0;
+  const a       = row.absences || null;
+  const manual  = a ? !!a.manualOverride : !!row.editedBy;
+  const editor  = fixedHoursEditor(row);
+  const absent  = a?.absentDates || [];
+  const hlDates = (a?.holidayLeaveDates || []).map((d) => (typeof d === "string" ? d : d?.date)).filter(Boolean); // BB-169
+
+  let line;
+  if (a && !manual && a.noSchedule) {
+    line = <strong className="text-amber-700 dark:text-amber-400">{fhNum(hours)}h · no roster in this cutoff, absences can't be checked</strong>;
+  } else if (a && !manual && absent.length > 0) {
+    line = <strong>{fhNum(a.baseHours)}h − {absent.length} absent day{absent.length === 1 ? "" : "s"} ({fhNum(a.deductedHours)}h) = {fhNum(hours)}h</strong>;
+  } else if (a && !manual) {
+    line = <strong>{fhNum(hours)}h · no absences</strong>;
+  } else {
+    line = <strong>Fixed hours: {fhNum(hours)}h</strong>;
+  }
+
+  return (
+    <div className="space-y-0.5 text-xs text-neutral-700 dark:text-neutral-300">
+      <div>
+        {line}
+        {leave > 0 && <span className="text-neutral-500"> · {fhNum(regular)} regular + {fhNum(leave)} leave</span>}
+      </div>
+      {manual && (
+        <div className="text-[11px] text-neutral-500">
+          Set by {editor || "an admin"}{row.editedAt ? ` on ${formatDateTime(row.editedAt, companyTimezone || "UTC")}` : ""}
+          {a ? ` · calculated: ${fhNum(a.hours)}h` : ""}
+        </div>
+      )}
+      {absent.length > 0 && (
+        <ul className="text-[11px] text-neutral-500">
+          {absent.map((d) => (
+            <li key={d.date}>{fmtPlainDay(d.date)} · {ABSENCE_REASON[d.reason] || d.reason} · −{fhNum(d.deductedHours)}h</li>
+          ))}
+        </ul>
+      )}
+      {hlDates.length > 0 && (
+        <div className="text-[11px] text-blue-700 dark:text-blue-300">
+          Holiday Leave: {hlDates.map((d) => fmtPlainDay(d).replace(/^\w+, /, "")).join(", ")} (not deducted)
+        </div>
+      )}
+      {a && isOpen && a.countedThrough && !a.noSchedule && (
+        <div className="text-[11px] text-neutral-400">Counted through {fmtPlainDay(a.countedThrough)}</div>
+      )}
+      {row.notes && <div className="text-[11px] text-neutral-400 italic">{row.notes}</div>}
+    </div>
+  );
+}
+
 export function CutoffReviewDialogs({ r, skip = [] }) {
   return (
     <>
@@ -2142,6 +2462,128 @@ export function OtRuleNote({ className = "" }) {
       <strong>Pre-approval:</strong> paid up to the schedule + approved OT. Early clock-ins and staying
       past that aren&apos;t paid. Decide a day&apos;s pending OT request before approving its punch.
     </p>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Edit & approve (List and Calendar). Corrected times in the company zone + a required reason
+// (server: 5–500 characters, EDIT_REASON_REQUIRED). BB-121: shows the hours it will pay and keeps
+// server errors in the dialog, by the field they belong to, instead of closing on a toast.
+// ─────────────────────────────────────────────────────────────────────────────
+function EditApproveDialog({ r }) {
+  const {
+    editModal, setEditModal, editedClockIn, setEditedClockIn, editedClockOut, setEditedClockOut,
+    editNotes, setEditNotes, doApprove, companyTimezone,
+  } = r;
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null); // { field: "reason" | "times" | null, message }
+  const rec = editModal?.rec;
+
+  // Reset the error whenever another punch is opened
+  const recId = rec?.id;
+  useEffect(() => { setErr(null); setBusy(false); }, [recId]);
+
+  // Preview: clock-out − clock-in, less this punch's unpaid lunch (the server's figure for it).
+  // About: the server applies its lunch rule again to the edited times.
+  const inIso  = editedClockIn  ? fromCompanyTzInput(editedClockIn,  companyTimezone) : null;
+  const outIso = editedClockOut ? fromCompanyTzInput(editedClockOut, companyTimezone) : null;
+  const spanH  = inIso && outIso ? (new Date(outIso) - new Date(inIso)) / 3600000 : null;
+  const lunchH = rec?.lunchDeductionMinutes != null ? rec.lunchDeductionMinutes / 60 : 0;
+  const payH   = spanH != null && spanH > 0 ? Math.max(0, spanH - lunchH) : null;
+  const badOrder = spanH != null && spanH <= 0;
+  const reasonLen = editNotes.trim().length;
+
+  const close = () => { if (!busy) setEditModal(null); };
+
+  const save = async () => {
+    if (!rec || busy) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await doApprove(rec.id, {
+        approvalMode:   "edit",
+        editedClockIn:  inIso  || undefined,
+        editedClockOut: outIso || undefined,
+        reason:         editNotes.trim(),
+        quiet:          true,
+      });
+      setEditModal(null);
+    } catch (e) {
+      const field = e.code === "EDIT_REASON_REQUIRED" ? "reason" : /clock-?out|clock-?in|after/i.test(e.message || "") ? "times" : null;
+      setErr({ field, message: e.message || "Couldn't save the edit." });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={!!editModal} onOpenChange={(o) => { if (!o) close(); }}>
+      <DialogContent className="w-[90vw] sm:max-w-[460px]">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Pencil className="w-4 h-4 text-amber-500" /> Edit Punch Log
+          </DialogTitle>
+          <DialogDescription>
+            {rec?.date} — corrections will be applied on approval
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-4 pt-2">
+          <div className="bg-neutral-50 dark:bg-neutral-800 rounded-xl p-3 text-sm space-y-1.5">
+            <div className="flex justify-between"><span className="text-neutral-400">Original Clock-In</span><span className="font-semibold">{rec?.timeIn}</span></div>
+            <div className="flex justify-between"><span className="text-neutral-400">Original Clock-Out</span><span className="font-semibold">{rec?.timeOut}</span></div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <Label className="text-xs font-bold uppercase tracking-wide text-neutral-500">Corrected Clock-In</Label>
+              <Input type="datetime-local" value={editedClockIn} onChange={(e) => { setEditedClockIn(e.target.value); setErr(null); }} />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs font-bold uppercase tracking-wide text-neutral-500">Corrected Clock-Out</Label>
+              <Input type="datetime-local" value={editedClockOut} onChange={(e) => { setEditedClockOut(e.target.value); setErr(null); }} />
+            </div>
+          </div>
+          <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+            <span className="text-neutral-400">Times are in the company timezone: <span className="font-medium text-neutral-600 dark:text-neutral-300">{companyTimezone}</span>. The clock-out can be on the next day.</span>
+            {payH != null && (
+              <span className="text-neutral-700 dark:text-neutral-200" title="Clock-out − clock-in, less this punch's unpaid lunch. The server applies its lunch rule on save.">
+                Pays about <strong>{parseFloat(payH.toFixed(2))}h</strong>{lunchH > 0 ? ` (−${parseFloat(lunchH.toFixed(2))}h lunch)` : ""}
+              </span>
+            )}
+          </div>
+          {(badOrder || err?.field === "times") && (
+            <p className="text-xs text-red-600 dark:text-red-400">{err?.field === "times" ? err.message : "The clock-out must be after the clock-in."}</p>
+          )}
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase tracking-wide text-neutral-500">Reason for edit <span className="text-red-600">*</span></Label>
+            <Input
+              placeholder="Why the times are changed (required, for the audit trail)"
+              value={editNotes}
+              maxLength={500}
+              onChange={(e) => { setEditNotes(e.target.value); if (err?.field === "reason") setErr(null); }}
+              aria-invalid={(reasonLen > 0 && reasonLen < 5) || err?.field === "reason"}
+            />
+            {/* BB-121: the server requires 5–500 characters (EDIT_REASON_REQUIRED) */}
+            <div className="flex justify-between text-xs">
+              <span className={(reasonLen > 0 && reasonLen < 5) || err?.field === "reason" ? "text-red-600 dark:text-red-400" : "text-neutral-400"}>
+                {err?.field === "reason" ? err.message : reasonLen < 5 ? "At least 5 characters." : ""}
+              </span>
+              <span className="text-neutral-400">{reasonLen}/500</span>
+            </div>
+          </div>
+          {err && !err.field && <p className="text-sm text-red-600 dark:text-red-400">{err.message}</p>}
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="outline" onClick={close} disabled={busy}>Cancel</Button>
+            <Button
+              className="bg-green-500 hover:bg-green-600 gap-2"
+              disabled={busy || badOrder || reasonLen < 5 || reasonLen > 500}
+              onClick={save}
+            >
+              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />} Save & Approve
+            </Button>
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -2272,78 +2714,7 @@ function CutoffReviewDialogsInner({ r, skip = [] }) {
   return (
     <>
       {/* ── Edit Modal ── */}
-      <Dialog open={!!editModal} onOpenChange={() => setEditModal(null)}>
-        <DialogContent className="w-[90vw] sm:max-w-[460px]">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Pencil className="w-4 h-4 text-amber-500" /> Edit Punch Log
-            </DialogTitle>
-            <DialogDescription>
-              {editModal?.rec?.date} — corrections will be applied on approval
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4 pt-2">
-            <div className="bg-neutral-50 dark:bg-neutral-800 rounded-xl p-3 text-sm space-y-1.5">
-              <div className="flex justify-between"><span className="text-neutral-400">Original Clock-In</span><span className="font-semibold">{editModal?.rec?.timeIn}</span></div>
-              <div className="flex justify-between"><span className="text-neutral-400">Original Clock-Out</span><span className="font-semibold">{editModal?.rec?.timeOut}</span></div>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label className="text-xs font-bold uppercase tracking-wide text-neutral-500">Corrected Clock-In</Label>
-                <Input
-                  type="datetime-local"
-                  value={editedClockIn}
-                  onChange={(e) => setEditedClockIn(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs font-bold uppercase tracking-wide text-neutral-500">Corrected Clock-Out</Label>
-                <Input
-                  type="datetime-local"
-                  value={editedClockOut}
-                  onChange={(e) => setEditedClockOut(e.target.value)}
-                />
-              </div>
-            </div>
-            <p className="text-xs text-neutral-400">Times are in the company timezone: <span className="font-medium text-neutral-600">{companyTimezone}</span></p>
-            <div className="space-y-1.5">
-              <Label className="text-xs font-bold uppercase tracking-wide text-neutral-500">Reason for edit <span className="text-red-600">*</span></Label>
-              <Input
-                placeholder="Why the times are changed (required, for the audit trail)"
-                value={editNotes}
-                maxLength={500}
-                onChange={(e) => setEditNotes(e.target.value)}
-                aria-invalid={editNotes.trim().length > 0 && editNotes.trim().length < 5}
-              />
-              {/* BB-121: the server requires 5–500 characters (EDIT_REASON_REQUIRED) */}
-              <div className="flex justify-between text-xs">
-                <span className={editNotes.trim().length > 0 && editNotes.trim().length < 5 ? "text-red-600 dark:text-red-400" : "text-neutral-400"}>
-                  {editNotes.trim().length < 5 ? "At least 5 characters." : ""}
-                </span>
-                <span className="text-neutral-400">{editNotes.trim().length}/500</span>
-              </div>
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setEditModal(null)}>Cancel</Button>
-              <Button
-                className="bg-green-500 hover:bg-green-600 gap-2"
-                disabled={editNotes.trim().length < 5 || editNotes.trim().length > 500}
-                onClick={() => {
-                  doApprove(editModal.rec.id, {
-                    approvalMode:   "edit",
-                    editedClockIn:  editedClockIn  ? fromCompanyTzInput(editedClockIn,  companyTimezone) : undefined,
-                    editedClockOut: editedClockOut ? fromCompanyTzInput(editedClockOut, companyTimezone) : undefined,
-                    reason:         editNotes.trim(),
-                  });
-                  setEditModal(null);
-                }}
-              >
-                <Check className="w-4 h-4" /> Save & Approve
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <EditApproveDialog r={r} />
 
       {/* ── Exclude Modal ── */}
       <Dialog open={!!excludeModal && !skip.includes("exclude")} onOpenChange={() => setExcludeModal(null)}>
@@ -2399,6 +2770,7 @@ function CutoffReviewDialogsInner({ r, skip = [] }) {
             </DialogTitle>
             <DialogDescription>
               Set this employee's hours for this cutoff. Paid leave is included in this total.
+              A value set here stops the automatic recalculation (absent days); use “Use calculated hours” to go back.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 pt-2">
@@ -2514,84 +2886,68 @@ function CutoffReviewDialogsInner({ r, skip = [] }) {
         );
       })()}
 
-      {/* ── Shift Picker Modal (B&C — Approve Schedule) ── */}
-      <Dialog open={!!shiftPickerModal} onOpenChange={() => setShiftPickerModal(null)}>
-        <DialogContent className="w-[90vw] sm:max-w-[400px]">
+      {/* ── Shift Picker Modal (B&C, or a DayCare day with several shifts — Approve Schedule) ──
+           BB-121: same restrained look as the Calendar's "Which shift is this?" dialog. */}
+      <Dialog open={!!shiftPickerModal} onOpenChange={(open) => { if (!open) setShiftPickerModal(null); }}>
+        <DialogContent className="w-[92vw] sm:max-w-[440px]">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Clock className="w-4 h-4 text-orange-500" /> Select Shift
-            </DialogTitle>
+            <DialogTitle className="text-base">Which shift is this?</DialogTitle>
             <DialogDescription>
-              Choose the shift to approve this punch against. The server will snap clock-in to shift start and cap clock-out at shift end.
+              {shiftPickerModal?.shifts.some((s) => s.onLeave)
+                ? "Scheduled pays the time worked in the shift you pick. Leave pays the rest."
+                : "Pick the shift this punch belongs to. Scheduled pays against that shift's start and end."}
             </DialogDescription>
           </DialogHeader>
-          {(shiftPickerModal?.timeIn || shiftPickerModal?.timeOut) && (
-            <div className="rounded-xl bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 px-4 py-3">
-              <p className="text-[10px] font-bold uppercase tracking-wide text-neutral-400 mb-1.5">Punch Time</p>
-              <p className="font-mono text-sm font-semibold text-neutral-800 dark:text-neutral-200">
-                {shiftPickerModal.timeIn} → {shiftPickerModal.timeOut}
+          {(shiftPickerModal?.timeIn || shiftPickerModal?.timeOut) && (() => {
+            // Drop the repeated date on the clock-out when the punch ends the same day ("Nov 21, 3:59 PM → 10:01 PM")
+            const tin = shiftPickerModal.timeIn || "—";
+            let tout = shiftPickerModal.timeOut || "no clock-out";
+            const day = tin.includes(", ") ? tin.slice(0, tin.lastIndexOf(", ") + 2) : null;
+            if (day && tout.startsWith(day)) tout = tout.slice(day.length);
+            return (
+              <p className="text-xs text-neutral-500">
+                Punch <span className="font-medium text-neutral-800 dark:text-neutral-200">{tin} → {tout}</span>
               </p>
-            </div>
-          )}
-          <div className="space-y-2 pt-2">
+            );
+          })()}
+          <div className="space-y-2">
             {shiftPickerModal?.shifts.map((shift) => {
-              const isUsed = shiftPickerModal.usedShiftIds?.has(shift.id);
+              // BB-168: on a shift with leave each punch pays only its own worked part, so it can be picked again
+              const alreadyUsed = !shift.onLeave && shiftPickerModal.usedShiftIds?.has(shift.id);
+              const leaveNote = shiftLeaveNote(shift);
+              const isUsed = alreadyUsed || fullyOnLeave(shift.onLeave);
+              // BB-121: the server's best-match shift gets a tag; the admin's click is still the decision
+              const isSuggested = !isUsed && shiftPickerModal.suggestedId === shift.id;
+              const w = shiftWindowFor(shift, shiftPickerModal.rawTimeIn, companyTimezone);
               return (
                 <button
                   key={shift.id}
+                  type="button"
                   disabled={isUsed}
-                  className={`w-full text-left px-4 py-3 rounded-xl border transition-all
-                    ${isUsed
-                      ? "border-neutral-100 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-800/50 cursor-not-allowed"
-                      : "border-neutral-200 dark:border-neutral-700 hover:border-orange-400 hover:bg-orange-50 dark:hover:bg-orange-900/10"
-                    }`}
                   onClick={() => {
                     if (isUsed) return;
                     doApprove(shiftPickerModal.recId, { approvalMode: "schedule", shiftId: shift.id });
                     setShiftPickerModal(null);
                   }}
+                  className={`w-full text-left rounded-lg border px-3 py-2.5 ${isUsed
+                    ? "border-neutral-100 dark:border-neutral-800 cursor-not-allowed"
+                    : `hover:border-orange-400 hover:bg-orange-50/50 dark:hover:bg-orange-950/20 ${isSuggested ? "border-orange-300 dark:border-orange-800" : "border-neutral-200 dark:border-neutral-800"}`}`}
                 >
-                  <div className="flex items-center justify-between">
-                    <p className={`font-semibold text-sm ${isUsed ? "text-neutral-400 dark:text-neutral-600" : "text-neutral-800 dark:text-neutral-200"}`}>
-                      {shift.shiftName}
-                    </p>
-                    {isUsed && (
-                      <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full bg-neutral-100 dark:bg-neutral-700 text-neutral-400 dark:text-neutral-500">
-                        Already used
-                      </span>
-                    )}
-                  </div>
-                  <p className={`font-mono text-xs mt-0.5 ${isUsed ? "text-neutral-300 dark:text-neutral-600" : "text-neutral-400"}`}>
-                    {(() => {
-                      // BB-121: shown in the company zone; the shift's own zone in small text when it differs
-                      const zone = shift.timeZone || companyTimezone;
-                      const punchIn = shiftPickerModal?.rawTimeIn;
-                      if (!punchIn || !zone || zone === companyTimezone || !/^\d{1,2}:\d{2}$/.test(shift.startTime || "")) {
-                        return <>{fmtShiftTime(shift.startTime)} – {fmtShiftTime(shift.endTime)}</>;
-                      }
-                      const day = new Date(punchIn).toLocaleDateString("en-CA", { timeZone: zone });
-                      const pad = (t) => t.padStart(5, "0");
-                      const sIso = fromCompanyTzInput(`${day}T${pad(shift.startTime)}`, zone);
-                      let eIso = fromCompanyTzInput(`${day}T${pad(shift.endTime)}`, zone);
-                      if (shift.crossesMidnight || new Date(eIso) <= new Date(sIso)) {
-                        const [y, m, d] = day.split("-").map(Number);
-                        const next = new Date(Date.UTC(y, m - 1, d + 1, 12)).toISOString().slice(0, 10);
-                        eIso = fromCompanyTzInput(`${next}T${pad(shift.endTime)}`, zone);
-                      }
-                      const t = (iso, z) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: z });
-                      return (
-                        <>
-                          {t(sIso, companyTimezone)} – {t(eIso, companyTimezone)}
-                          <span className="block font-sans text-[11px]">{fmtShiftTime(shift.startTime)} – {fmtShiftTime(shift.endTime)} {zone.split("/").pop().replace(/_/g, " ")} time</span>
-                        </>
-                      );
-                    })()}
+                  <p className={`flex items-center justify-between gap-2 text-sm font-semibold ${isUsed ? "text-neutral-400 dark:text-neutral-600" : "text-neutral-900 dark:text-neutral-100"}`}>
+                    {shift.shiftName || "Shift"}
+                    {isSuggested && <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full border border-orange-200 dark:border-orange-900 text-orange-700 dark:text-orange-400">Best match</span>}
+                    {alreadyUsed && <span className="text-[10px] font-medium text-neutral-400">Already used that day</span>}
                   </p>
+                  <p className={`text-xs ${isUsed ? "text-neutral-400 dark:text-neutral-600" : "text-neutral-600 dark:text-neutral-300"}`}>
+                    {w ? w.text : `${fmtShiftTime(shift.startTime) || "—"} – ${fmtShiftTime(shift.endTime) || "—"}`}
+                    {w?.zoneText && <span className="text-neutral-400"> · {w.zoneText}</span>}
+                  </p>
+                  {leaveNote && <p className={`text-[11px] ${isUsed ? "text-neutral-400 dark:text-neutral-600" : "text-neutral-500"}`}>{leaveNote}</p>}
                 </button>
               );
             })}
           </div>
-          <div className="flex justify-end pt-2">
+          <div className="flex justify-end pt-1">
             <Button variant="outline" onClick={() => setShiftPickerModal(null)}>Cancel</Button>
           </div>
         </DialogContent>

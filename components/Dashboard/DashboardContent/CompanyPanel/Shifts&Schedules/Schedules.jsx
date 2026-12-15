@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useMemo, useCallback } from "react";
+import { useEffect, useState, useMemo, useCallback, useRef } from "react";
 import { 
   Calendar, 
   Clock, 
@@ -140,6 +140,9 @@ export default function ModernCompanySchedules() {
     density: rosterDensity, setDensity: setRosterDensity,
     departmentId: rosterDepartmentId, setDepartmentId: setRosterDepartmentId,
   };
+  // BB-173: set by the Patients roster while it has unsaved changes; it asks before they're lost
+  const rosterLeaveGuard = useRef(null);
+  const leaveRoster = (fn) => (rosterLeaveGuard.current ? rosterLeaveGuard.current(fn) : fn());
   const onPatientBillingOff = useCallback(() => { setPatientBillingOn(false); setRosterSide("employees"); }, []);
 
   useEffect(() => {
@@ -550,7 +553,7 @@ export default function ModernCompanySchedules() {
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  onClick={() => setViewMode(id)}
+                  onClick={() => { if (id !== viewMode) leaveRoster(() => setViewMode(id)); }}
                   className={`flex items-center gap-1.5 px-3 py-2 -mb-px border-b-2 text-sm font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-t-sm ${
                     active
                       ? "border-foreground text-foreground"
@@ -862,7 +865,7 @@ export default function ModernCompanySchedules() {
                   <Segmented
                     options={[{ id: "employees", label: "Employees" }, { id: "patients", label: "Patients" }]}
                     value={rosterSide}
-                    onChange={setRosterSide}
+                    onChange={(side) => { if (side !== rosterSide) leaveRoster(() => setRosterSide(side)); }}
                   />
                 )}
               </div>
@@ -880,6 +883,7 @@ export default function ModernCompanySchedules() {
                   API_URL={API_URL}
                   shared={rosterShared}
                   onBillingOff={onPatientBillingOff}
+                  leaveGuardRef={rosterLeaveGuard}
                 />
               ) : (
                 <SchedulesRosterView
@@ -888,7 +892,7 @@ export default function ModernCompanySchedules() {
                   token={token}
                   API_URL={API_URL}
                   onOtRuleChange={setRosterOtRule}
-                  shared={rosterShared}
+                  shared={rosterDensity === "fit" ? { ...rosterShared, density: "compact" } : rosterShared} // BB-173: "Fit" is Patients only
                 />
               )}
             </CardContent>

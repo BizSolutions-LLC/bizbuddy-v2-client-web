@@ -24,11 +24,13 @@ const CompanyConfigurations = load(() => import("./CompanyConfigurations"));
 const LeaveSettings = load(() => import("./LeaveSettings"));
 const NotificationSettings = load(() => import("./NotificationSettings"));
 const SettingsHistory = load(() => import("./SettingsHistory"));
+const Holidays = load(() => import("./Holidays")); // BB-169
 const CompanySubscription = load(() => import("./CompanySubscription"));
 const CompanyAndAccsDeletion = load(() => import("./Company&AccsDeletion"));
 
 const PAGES = {
   leave: LeaveSettings,
+  holidays: Holidays,
   notifications: NotificationSettings,
   history: SettingsHistory,
   subscription: CompanySubscription,

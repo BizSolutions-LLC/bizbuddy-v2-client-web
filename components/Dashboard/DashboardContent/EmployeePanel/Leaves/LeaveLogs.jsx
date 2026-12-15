@@ -48,7 +48,7 @@ import {
 } from "@/components/ui/select";
 import CutoffDateRangeFilter, { periodRangeKey } from "@/components/common/CutoffDateRangeFilter";
 import { resolveLeavePayOutcome } from "@/lib/leaveBalanceUtils";
-import { sharedLeaveWindows } from "@/lib/leaveWindows";
+import { sharedLeaveWindows, workedText } from "@/lib/leaveWindows";
 import LeaveWindowsHint from "@/components/common/LeaveWindowsHint";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL;
@@ -79,10 +79,12 @@ const fmtSubmitted = (isoStr) =>
     day: "numeric",
   });
 
+// Older servers only: shift times are stored as wall-clock times in UTC, so they're read in
+// UTC and never converted to the computer's zone (8:00 AM showed as 4:00 PM in Manila).
 const fmtShiftTime = (t) => {
   if (!t) return "—";
   try {
-    return new Date(t).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: true });
+    return new Date(t).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "UTC" });
   } catch {
     return t;
   }
@@ -125,6 +127,74 @@ const REVERT_EXPLANATION = "Approved, but the employee punched in on this day. T
 
 // BB-125: an approved leave with some (not all) days reverted
 const isPartlyReverted = (leave) => leave?.status === "approved" && !!leave?.reversion;
+
+// ── BB-168: per-day leave preview (GET /api/leaves/affected-schedules → days[]) ──
+const dayDateOf = (d) => {
+  const v = typeof d === "string" ? d : d?.date;
+  return v ? String(v).slice(0, 10) : null;
+};
+const fmtHrs = (h) => `${Number(h || 0).toFixed(2).replace(/\.?0+$/, "")}h`;
+const shortDay = (iso) => toLocalDate(iso).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+const windowText = (w) => (w.start === w.end ? "Whole day" : `${w.start ?? ""} – ${w.end ?? ""}`); // midnight to midnight
+const zoneOf = (list) => {
+  const z = (list || []).find((w) => w?.zoneLabel)?.zoneLabel;
+  return z ? ` (${z} time)` : "";
+};
+
+/** One day of the request: what the leave covers that day (the server works it out) */
+function LeavePreviewDay({ day, last, shifts, shiftSelection, onToggleShift, shiftTime }) {
+  const iso = dayDateOf(day);
+  const leave = Array.isArray(day.leave) ? day.leave : [];
+  const refused = day.status === "worked" || day.status === "clocked_in";
+  const off = day.status === "off";
+  let detail;
+  if (day.status === "leave") {
+    detail = <span>{leave.map((w) => `${w.shiftName ? `${w.shiftName} ` : ""}${windowText(w)}`).join(", ")}{zoneOf(leave)}</span>;
+  } else if (day.status === "partial") {
+    detail = (
+      <span>
+        Leave <span className="font-medium text-neutral-700 dark:text-neutral-200">{leave.map(windowText).join(", ")}</span>{zoneOf(leave)}
+        {day.punches?.length ? <span className="text-neutral-400"> (worked {workedText(day.punches)})</span> : null}
+      </span>
+    );
+  } else if (day.status === "worked") {
+    detail = <span className="text-red-600 dark:text-red-400">You worked your whole shift on {shortDay(iso)}, nothing to take</span>;
+  } else if (day.status === "clocked_in") {
+    detail = <span className="text-red-600 dark:text-red-400">You&apos;re still clocked in on {shortDay(iso)}. Clock out first</span>;
+  } else if (day.status === "default") {
+    detail = <span>No shift scheduled{leave.length ? ` · ${leave.map(windowText).join(", ")}` : " · uses the times above"}</span>;
+  } else {
+    detail = <span>Not counted</span>;
+  }
+  return (
+    <div className={`flex items-start justify-between gap-3 px-3 py-2 ${last ? "" : "border-b border-neutral-200 dark:border-neutral-700"} ${refused ? "bg-red-50/60 dark:bg-red-950/10" : ""} ${off ? "opacity-50" : ""}`}>
+      <div className="min-w-0">
+        <div className="text-xs font-medium">{fmtDate(iso)}</div>
+        {/* With checkboxes below, a whole-shift day's times are already there: don't say them twice */}
+        {!(day.status === "leave" && shifts.length >= 2) && (
+          <div className="text-[11px] text-neutral-500 mt-0.5">{detail}</div>
+        )}
+        {/* BB-054: a day with 2+ rostered shifts (e.g. Driver/Aide AM, Regular, PM): pick which ones */}
+        {shifts.length >= 2 && (
+          <div className="mt-1.5 flex flex-col gap-1">
+            {shifts.map((sh) => (
+              <label key={sh.userShiftId} className="flex items-center gap-2 text-[11px] text-neutral-600 dark:text-neutral-300 cursor-pointer">
+                <Checkbox
+                  checked={shiftSelection[sh.userShiftId] !== false}
+                  onCheckedChange={(v) => onToggleShift(sh.userShiftId, !!v)}
+                />
+                <span>{sh.shiftName} <span className="text-neutral-400">{shiftTime(sh)}</span></span>
+              </label>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className={`text-xs font-medium whitespace-nowrap ${refused || off ? "text-neutral-400 line-through" : "text-orange-600"}`}>
+        {fmtHrs(day.hours)}
+      </div>
+    </div>
+  );
+}
 
 function PartlyRevertedTag() {
   return (
@@ -199,6 +269,8 @@ export default function EmployeeLeaveRequests() {
   // Actual day-by-day paid/unpaid outcome — GET /:id/days, only meaningful once decided
   const [dayBreakdown,        setDayBreakdown]        = useState([]);
   const [dayBreakdownLoading, setDayBreakdownLoading] = useState(false);
+  // BB-168: pending requests get a preview of what the leave covers: { totalHours } (null = decided)
+  const [dayPreview,          setDayPreview]          = useState(null);
 
   // BB-124 (added task): company zone, so leave times only name their zone when it
   // differs (e.g. Manila shifts in a Los Angeles company). null → zone always shown.
@@ -230,7 +302,7 @@ export default function EmployeeLeaveRequests() {
     ? new Date(`${noticeEarliest}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" })
     : "";
   const noticeText = noticeDays
-    ? `Leave must be filed at least ${noticeDays === 1 ? "1 day" : `${noticeDays} days`} ahead (from ${noticeEarliestLabel}).`
+    ? `Leave must be filed at least ${noticeDays === 1 ? "1 day" : `${noticeDays} days`} ahead (from ${noticeEarliestLabel}). Days you already punched are exempt.`
     : "";
 
   // Day breakdown grouped by date (BB-045 split days), and the times shared by every day
@@ -272,6 +344,12 @@ export default function EmployeeLeaveRequests() {
   // (doesn't know about unticked shifts) and the final 409 from /submit.
   const [punchOverlaps,    setPunchOverlaps]    = useState([]);
   const [submitConflicts,  setSubmitConflicts]  = useState([]);
+  // BB-168: the server's per-day plan (null = older server → the old shift list), its total,
+  // the days it refuses, and a refusal from submit ({ code, message, dates })
+  const [previewDays,      setPreviewDays]      = useState(null);
+  const [previewTotal,     setPreviewTotal]     = useState(null);
+  const [previewRefused,   setPreviewRefused]   = useState([]);
+  const [submitRefusal,    setSubmitRefusal]    = useState(null);
   const scheduleTimerRef = useRef(null);
 
   // ── Derived / computed ────────────────────────────────────────────────────
@@ -331,6 +409,46 @@ export default function EmployeeLeaveRequests() {
     [affectedSchedules, shiftSelection]
   );
 
+  // BB-168: the preview follows the shift checkboxes too. A string key (not the array) so a
+  // refetch that returns the same selection doesn't fetch again.
+  const excludedKey = useMemo(
+    () => Object.keys(shiftSelection).filter(id => shiftSelection[id] === false).sort().join(","),
+    [shiftSelection]
+  );
+
+  // BB-160 + BB-168: a day already punched is exempt from the notice rule (leaving mid-day
+  // sick can be filed the same day). Without the preview, any day too soon blocks.
+  const noticeBlocked = useMemo(() => {
+    if (!noticeEarliest || !startDate || startDate >= noticeEarliest) return false;
+    if (!previewDays) return true;
+    return previewDays.some(d => {
+      const iso = dayDateOf(d);
+      return iso && iso < noticeEarliest && d.status !== "off" && !(d.punches?.length);
+    });
+  }, [noticeEarliest, startDate, previewDays]);
+
+  // BB-168: days that can't be taken (whole shift worked / still clocked in)
+  const refusedDates = useMemo(() => {
+    const set = new Set(previewRefused);
+    (previewDays || []).forEach(d => { if (d.status === "worked" || d.status === "clocked_in") set.add(dayDateOf(d)); });
+    (submitRefusal?.dates || []).forEach(x => set.add(x));
+    return [...set].filter(Boolean).sort();
+  }, [previewRefused, previewDays, submitRefusal]);
+
+  // Still clocked in → clock out first; whole shift worked → leave the day out
+  const clockedInDates = useMemo(() => {
+    const set = new Set((previewDays || []).filter(d => d.status === "clocked_in").map(dayDateOf));
+    if (submitRefusal?.code === "LEAVE_DAY_CLOCKED_IN") submitRefusal.dates.forEach(x => set.add(x));
+    return refusedDates.filter(x => set.has(x));
+  }, [previewDays, submitRefusal, refusedDates]);
+  const workedDates = refusedDates.filter(x => !clockedInDates.includes(x));
+
+  // BB-168: the From/To times only matter on days with no shift
+  const showTimeInputs = previewDays ? previewDays.some(d => d.status === "default") : true;
+  const previewHours = previewDays
+    ? (previewTotal ?? previewDays.reduce((s, d) => s + (Number(d.hours) || 0), 0))
+    : null;
+
   // How many real shifts land on each date — only dates with 2+ get a
   // per-shift checkbox; a single shift or a fallback day is unambiguous.
   const realShiftCountByDate = useMemo(() => {
@@ -358,6 +476,8 @@ export default function EmployeeLeaveRequests() {
     () => affectedSchedules.some(s => !s.isFallback),
     [affectedSchedules]
   );
+  // Older server (no per-day plan): the times stay visible but greyed out on shift days
+  const timesDisabled = !previewDays && hasRealShiftDay;
   const hasFallbackDay = useMemo(
     () => affectedSchedules.some(s => s.isFallback),
     [affectedSchedules]
@@ -599,6 +719,7 @@ export default function EmployeeLeaveRequests() {
     if (!token || !startDate || !endDate || new Date(startDate) > new Date(endDate)) {
       setAffectedSchedules([]);
       setPunchOverlaps([]);
+      setPreviewDays(null); setPreviewTotal(null); setPreviewRefused([]);
       setLoadingSchedules(false);
       return;
     }
@@ -607,22 +728,28 @@ export default function EmployeeLeaveRequests() {
     scheduleTimerRef.current = setTimeout(async () => {
       try {
         const res  = await fetch(
-          `${API_URL}/api/leaves/affected-schedules?startDate=${startDate}&endDate=${endDate}&fromTime=${startTime}&toTime=${endTime}&includeWeekends=${includeWeekends}`,
+          `${API_URL}/api/leaves/affected-schedules?startDate=${startDate}&endDate=${endDate}&fromTime=${startTime}&toTime=${endTime}&includeWeekends=${includeWeekends}${excludedKey ? `&excludedShiftIds=${encodeURIComponent(excludedKey)}` : ""}`,
           { headers: { Authorization: `Bearer ${token}` } }
         );
         const data = await res.json();
         setAffectedSchedules(Array.isArray(data.data) ? data.data : []);
         setPunchOverlaps(Array.isArray(data.punchOverlaps) ? data.punchOverlaps : []);
+        // BB-168: per-day plan (absent on an older server → old shift list)
+        // (an empty list means the plan failed on the server: same fallback)
+        setPreviewDays(Array.isArray(data.days) && data.days.length > 0 ? data.days : null);
+        setPreviewTotal(typeof data.totalHours === "number" ? data.totalHours : null);
+        setPreviewRefused(Array.isArray(data.refusedDays) ? data.refusedDays.map(dayDateOf).filter(Boolean) : []);
       } catch {
         setAffectedSchedules([]);
         setPunchOverlaps([]);
+        setPreviewDays(null); setPreviewTotal(null); setPreviewRefused([]);
       } finally {
         setLoadingSchedules(false);
       }
     }, 500);
 
     return () => { if (scheduleTimerRef.current) clearTimeout(scheduleTimerRef.current); };
-  }, [token, startDate, endDate, startTime, endTime, includeWeekends]);
+  }, [token, startDate, endDate, startTime, endTime, includeWeekends, excludedKey]);
 
   // BB-054: reconcile shift-selection state against whatever the latest
   // affected-schedules fetch returned — new real shifts default to selected
@@ -641,22 +768,32 @@ export default function EmployeeLeaveRequests() {
   // sent — drop it as soon as any of those change.
   useEffect(() => {
     setSubmitConflicts([]);
+    setSubmitRefusal(null);
   }, [startDate, endDate, startTime, endTime, includeWeekends, shiftSelection]);
 
   useEffect(() => { fetchLeaves(); fetchPolicies(); fetchCutoffPeriods(); }, [fetchLeaves, fetchPolicies, fetchCutoffPeriods]);
 
-  // Fetch actual paid/unpaid day breakdown when a decided request is selected
+  // Day list of the selected request: the actual paid/unpaid outcome once decided, or (BB-168)
+  // what the leave would cover while it's pending
   useEffect(() => {
-    if (!token || !selectedRow || !["approved", "rejected", "reverted"].includes(selectedRow.status)) {
-      setDayBreakdown([]);
-      return;
+    setDayBreakdown([]);
+    setDayPreview(null);
+    if (!token || !selectedRow || !["pending", "pending_secondary", "approved", "rejected", "reverted"].includes(selectedRow.status)) {
+      setDayBreakdownLoading(false);
+      return undefined;
     }
+    let cancelled = false; // another request picked meanwhile: drop this answer
     setDayBreakdownLoading(true);
     fetch(`${API_URL}/api/leaves/${selectedRow.id}/days`, { headers: { Authorization: `Bearer ${token}` } })
       .then(r => r.ok ? r.json() : Promise.reject())
-      .then(data => setDayBreakdown(Array.isArray(data.data) ? data.data : []))
-      .catch(() => setDayBreakdown([]))
-      .finally(() => setDayBreakdownLoading(false));
+      .then(data => {
+        if (cancelled) return;
+        setDayBreakdown(Array.isArray(data.data) ? data.data : []);
+        setDayPreview(data.preview ? { totalHours: data.totalHours } : null);
+      })
+      .catch(() => {})
+      .finally(() => { if (!cancelled) setDayBreakdownLoading(false); });
+    return () => { cancelled = true; };
   }, [token, selectedRow]);
 
   useEffect(() => {
@@ -672,6 +809,7 @@ export default function EmployeeLeaveRequests() {
     setAffectedSchedules([]); setLoadingSchedules(false);
     setShiftSelection({}); setIncludeWeekends(true);
     setPunchOverlaps([]); setSubmitConflicts([]);
+    setPreviewDays(null); setPreviewTotal(null); setPreviewRefused([]); setSubmitRefusal(null);
     setErrors({});
     if (scheduleTimerRef.current) clearTimeout(scheduleTimerRef.current);
   }
@@ -681,7 +819,7 @@ export default function EmployeeLeaveRequests() {
     if (!leaveType)  errs.leaveType  = "Leave type is required";
     if (!approverId) errs.approverId = "Approver is required";
     if (!startDate)  errs.startDate  = "Start date is required";
-    else if (noticeEarliest && startDate < noticeEarliest) errs.startDate = noticeText; // BB-160
+    else if (noticeBlocked) errs.startDate = noticeText; // BB-160 (punched days exempt, BB-168)
     if (!endDate)    errs.endDate    = "End date is required";
     if (startDate && endDate && new Date(startDate) > new Date(endDate))
       errs.endDate = "End date must be after start date";
@@ -737,6 +875,16 @@ export default function EmployeeLeaveRequests() {
         }
         setErrors((er) => ({ ...er, startDate: data.message }));
         toast.error(data.message ?? "Leave must be filed further ahead.");
+        return;
+      }
+      // BB-168: a day fully worked / still clocked in, or nothing to charge — keep the form open
+      if (["LEAVE_DAY_WORKED", "LEAVE_DAY_CLOCKED_IN", "LEAVE_NO_HOURS"].includes(data.code)) {
+        setSubmitRefusal({
+          code: data.code,
+          message: data.message || "Some days can't be taken as leave.",
+          dates: data.code === "LEAVE_NO_HOURS" ? [] : (Array.isArray(data.days) ? data.days.map(dayDateOf).filter(Boolean) : []),
+        });
+        toast.error(data.message ?? "Some days can't be taken as leave.");
         return;
       }
       if (res.status === 409 && data.code === "LEAVE_OVERLAPS_PUNCH") {
@@ -1047,7 +1195,7 @@ export default function EmployeeLeaveRequests() {
 
                 {(dayBreakdownLoading || dayBreakdown.length > 0) && (
                   <>
-                    <div style={SEC_LBL}>Actual day-by-day outcome</div>
+                    <div style={SEC_LBL}>{["pending", "pending_secondary"].includes(selectedRow.status) ? "What this leave covers" : "Actual day-by-day outcome"}</div>
                     {dayBreakdownLoading ? (
                       <div style={{ fontSize: 11, color: "#bbb", display: "flex", alignItems: "center", gap: 5, marginBottom: 6 }}>
                         <Loader2 size={11} className="animate-spin" /> Loading…
@@ -1070,6 +1218,16 @@ export default function EmployeeLeaveRequests() {
                                   <span style={{ fontSize: 11, color: "#555" }}>{fmtDate(entries[0].date)}</span>
                                   {/* BB-124 (added task): times + hover detail, when days differ */}
                                   {!dayShared && <LeaveWindowsHint windows={entries[0].windows} companyTz={companyTz} />}
+                                  {/* BB-168: the part of the day that was worked (sent for pending requests) */}
+                                  {entries[0].punches?.length > 0 && (
+                                    <span className="text-[10px] text-neutral-400">worked {workedText(entries[0].punches)}</span>
+                                  )}
+                                  {/* BB-168: a punch was honored and the day cut down to the time not worked */}
+                                  {entries.some((d) => d.shortened) && (
+                                    <span className="text-[10px] text-neutral-400" title="You worked part of this day, so the leave covers only the rest of your shift. The difference went back to your balance.">
+                                      Shortened{entries.find((d) => d.shortened)?.originalHours != null ? ` from ${fmtHrs(entries.find((d) => d.shortened).originalHours)}` : ""} · you worked part of the day
+                                    </span>
+                                  )}
                                 </div>
                                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                                   {entries.map((d, j) => (
@@ -1083,7 +1241,7 @@ export default function EmployeeLeaveRequests() {
                                         }}>
                                           Reverted
                                         </span>
-                                      ) : (
+                                      ) : d.isPaid == null ? null : ( // paid/unpaid is decided at approval
                                         <span style={{
                                           fontSize: 10, fontWeight: 500, padding: "2px 7px", borderRadius: 20,
                                           background: d.isPaid ? "#eaf3de" : "#faeeda",
@@ -1101,6 +1259,12 @@ export default function EmployeeLeaveRequests() {
                           })()}
                         </div>
                       </div>
+                      {dayPreview?.totalHours != null && (
+                        <div className="flex items-center justify-between text-[11px] text-neutral-500 mb-1.5">
+                          <span>Total leave</span>
+                          <span className="font-medium text-orange-600">{fmtHrs(dayPreview.totalHours)}</span>
+                        </div>
+                      )}
                       </>
                     )}
                   </>
@@ -1431,26 +1595,25 @@ export default function EmployeeLeaveRequests() {
               <div style={FIELD_LABEL}>
                 <Calendar size={12} /> Start date <span style={{ color: "#f97316" }}>*</span>
               </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 110px", gap: 8 }}>
+              <div className={`grid gap-2 ${showTimeInputs ? "grid-cols-[1fr_110px]" : "grid-cols-1"}`}>
                 <input
                   type="date"
                   value={startDate}
-                  min={noticeEarliest || undefined}
                   onChange={e => { setStartDate(e.target.value); setErrors(er => ({ ...er, startDate: undefined })); }}
                   style={{ ...INPUT_BASE, border: `0.5px solid ${errors.startDate ? "#ef4444" : "#d0d0d0"}` }}
                 />
-                <input
+                {showTimeInputs && <input
                   type="time"
                   value={startTime}
                   onChange={e => setStartTime(e.target.value)}
-                  disabled={hasRealShiftDay}
+                  disabled={timesDisabled}
                   style={{
                     ...INPUT_BASE, width: 110, border: "0.5px solid #d0d0d0",
-                    background: hasRealShiftDay ? "#f5f5f3" : undefined,
-                    color:      hasRealShiftDay ? "#bbb"    : undefined,
-                    cursor:     hasRealShiftDay ? "not-allowed" : undefined,
+                    background: timesDisabled ? "#f5f5f3" : undefined,
+                    color:      timesDisabled ? "#bbb"    : undefined,
+                    cursor:     timesDisabled ? "not-allowed" : undefined,
                   }}
-                />
+                />}
               </div>
               {errors.startDate && (
                 <p style={{ fontSize: 11, color: "#ef4444", display: "flex", alignItems: "center", gap: 3 }}>
@@ -1468,32 +1631,38 @@ export default function EmployeeLeaveRequests() {
               <div style={FIELD_LABEL}>
                 <Calendar size={12} /> End date <span style={{ color: "#f97316" }}>*</span>
               </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 110px", gap: 8 }}>
+              <div className={`grid gap-2 ${showTimeInputs ? "grid-cols-[1fr_110px]" : "grid-cols-1"}`}>
                 <input
                   type="date"
                   value={endDate}
                   onChange={e => { setEndDate(e.target.value); setErrors(er => ({ ...er, endDate: undefined })); }}
                   style={{ ...INPUT_BASE, border: `0.5px solid ${errors.endDate ? "#ef4444" : "#d0d0d0"}` }}
                 />
-                <input
+                {showTimeInputs && <input
                   type="time"
                   value={endTime}
                   onChange={e => setEndTime(e.target.value)}
-                  disabled={hasRealShiftDay}
+                  disabled={timesDisabled}
                   style={{
                     ...INPUT_BASE, width: 110, border: "0.5px solid #d0d0d0",
-                    background: hasRealShiftDay ? "#f5f5f3" : undefined,
-                    color:      hasRealShiftDay ? "#bbb"    : undefined,
-                    cursor:     hasRealShiftDay ? "not-allowed" : undefined,
+                    background: timesDisabled ? "#f5f5f3" : undefined,
+                    color:      timesDisabled ? "#bbb"    : undefined,
+                    cursor:     timesDisabled ? "not-allowed" : undefined,
                   }}
-                />
+                />}
               </div>
               {errors.endDate && (
                 <p style={{ fontSize: 11, color: "#ef4444", display: "flex", alignItems: "center", gap: 3 }}>
                   <AlertCircle size={11} />{errors.endDate}
                 </p>
               )}
-              {hasRealShiftDay ? (
+              {previewDays ? (
+                <p className="text-[11px] text-muted-foreground">
+                  {showTimeInputs
+                    ? "The times apply only to days with no scheduled shift, capped at your company's default shift length."
+                    : "No times needed: the leave follows your scheduled shifts, minus any time you already worked."}
+                </p>
+              ) : hasRealShiftDay ? (
                 <p style={{ fontSize: 11, color: "#bbb" }}>
                   Time window not needed — every day in this range already has a scheduled shift.
                 </p>
@@ -1546,7 +1715,47 @@ export default function EmployeeLeaveRequests() {
                 <p style={{ fontSize: 11, color: "#bbb", marginTop: -3 }}>
                   When off, Saturdays/Sundays with no scheduled shift won&apos;t count toward this leave. A weekend day with a real scheduled shift is always included.
                 </p>
-                {loadingSchedules ? (
+                {previewDays ? (
+                  // BB-168: what the leave covers, day by day (worked time taken out on punched days)
+                  <div className={`border border-neutral-200 dark:border-neutral-700 rounded-lg overflow-hidden transition-opacity ${loadingSchedules ? "opacity-60" : ""}`}>
+                    <div className="flex items-center justify-between px-3 py-2 bg-neutral-50 dark:bg-neutral-800/50 border-b border-neutral-200 dark:border-neutral-700 text-[11px] text-neutral-500">
+                      <span className="flex items-center gap-1.5 font-medium">
+                        <CalendarDays className="h-3.5 w-3.5" /> What this leave covers
+                        {loadingSchedules && <Loader2 className="h-3 w-3 animate-spin" />}
+                      </span>
+                      <span>{previewDays.length} day{previewDays.length === 1 ? "" : "s"}</span>
+                    </div>
+                    {previewDays.length === 0 ? (
+                      <div className="px-3 py-2.5 text-xs text-neutral-500">Nothing to charge in this range.</div>
+                    ) : previewDays.map((d, i) => {
+                      const iso = dayDateOf(d);
+                      return (
+                        <LeavePreviewDay
+                          key={iso ?? i}
+                          day={d}
+                          last={i === previewDays.length - 1}
+                          shifts={affectedSchedules.filter(sh => !sh.isFallback && sh.userShiftId && sh.assignedDate?.slice(0, 10) === iso)}
+                          shiftSelection={shiftSelection}
+                          onToggleShift={(id, v) => setShiftSelection(prev => ({ ...prev, [id]: v }))}
+                          shiftTime={sh => (sh.startTimeLocal && sh.endTimeLocal
+                            ? `${overlapTime(sh.startTimeLocal, sh.assignedDate.slice(0, 10))} – ${overlapTime(sh.endTimeLocal, sh.assignedDate.slice(0, 10))}`
+                            : `${fmtShiftTime(sh.startTime)} – ${fmtShiftTime(sh.endTime)}`)}
+                        />
+                      );
+                    })}
+                    <div className="flex items-center justify-between gap-3 px-3 py-2 bg-neutral-50 dark:bg-neutral-800/50 border-t border-neutral-200 dark:border-neutral-700 text-[11px]">
+                      <span className="text-neutral-500">Total leave</span>
+                      <span className="flex items-center gap-1.5">
+                        <span className="font-medium text-orange-600">{fmtHrs(previewHours)}</span>
+                        {selectedPolicy && resolvedIsPaid && (
+                          <span className={previewHours > (Number(selectedPolicy.balanceHours) || 0) ? "text-amber-700 dark:text-amber-400" : "text-neutral-400"}>
+                            of {fmtHrs(selectedPolicy.balanceHours)} available
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                  </div>
+                ) : loadingSchedules ? (
                   <div style={{ height: 44, background: "#f5f5f3", borderRadius: 8, animation: "pulse 1.5s ease-in-out infinite" }} className="animate-pulse" />
                 ) : affectedSchedules.length === 0 ? (
                   <div style={{ border: "0.5px solid #e5e5e5", borderRadius: 8, overflow: "hidden" }}>
@@ -1624,6 +1833,22 @@ export default function EmployeeLeaveRequests() {
                   </div>
                 )}
 
+                {/* BB-168: days that can't be taken block Submit; say which ones */}
+                {(refusedDates.length > 0 || submitRefusal?.code === "LEAVE_NO_HOURS") && (
+                  <div className="flex items-start gap-1.5 mt-1 text-xs text-red-600 dark:text-red-400">
+                    <AlertCircle className="h-3.5 w-3.5 flex-shrink-0 mt-px" />
+                    <div>
+                      {clockedInDates.length > 0 && (
+                        <p>Clock out first to file leave for {clockedInDates.map(shortDay).join(", ")}.</p>
+                      )}
+                      {workedDates.length > 0 && (
+                        <p>Nothing to take on {workedDates.map(shortDay).join(", ")}. Change the dates to leave {workedDates.length === 1 ? "that day" : "those days"} out.</p>
+                      )}
+                      {refusedDates.length === 0 && <p>{submitRefusal.message}</p>}
+                    </div>
+                  </div>
+                )}
+
                 {/* BB-124: leave overlaps a punch — submit refusal wins over the preview */}
                 {!loadingSchedules && (submitConflicts.length > 0 || punchOverlaps.length > 0) && (
                   <div className="flex flex-col gap-1 mt-1 text-xs text-amber-700 dark:text-amber-400">
@@ -1686,7 +1911,7 @@ export default function EmployeeLeaveRequests() {
               </Button>
               <Button
                 onClick={handleSubmit}
-                disabled={submitting || !leaveType || !approverId || !startDate || !endDate || reason.trim().length < 10 || !!duplicateConflict}
+                disabled={submitting || !leaveType || !approverId || !startDate || !endDate || reason.trim().length < 10 || !!duplicateConflict || refusedDates.length > 0}
                 className="h-8 text-xs rounded-lg bg-orange-500 hover:bg-orange-600 text-white px-3 gap-1.5"
               >
                 {submitting

@@ -215,21 +215,26 @@ export const StatusHistoryList = ({ history }) => {
 };
 
 /** Review page header: "Reopened ×N" + a History button listing every status move with its timestamp. */
-export const CutoffHistoryButton = ({ cutoff }) => {
+// compact (Calendar page): one icon with the count; the reopen count moves inside the popover.
+export const CutoffHistoryButton = ({ cutoff, compact = false }) => {
   if (!cutoff) return null;
   const history = cutoff.statusHistory || [];
   return (
     <div className="flex items-center gap-2">
-      <ReopenedBadge period={cutoff} />
+      {!compact && <ReopenedBadge period={cutoff} />}
       <Popover>
         <PopoverTrigger asChild>
-          <Button size="sm" variant="ghost" className="gap-1.5 text-neutral-600 dark:text-neutral-300">
-            <History className="w-3.5 h-3.5" /> History
+          <Button size="sm" variant="ghost" className={`gap-1.5 text-neutral-600 dark:text-neutral-300 ${compact ? "px-2" : ""}`}
+            aria-label={compact ? "Status history" : undefined} title={compact ? "Status history" : undefined}>
+            <History className={compact ? "w-4 h-4" : "w-3.5 h-3.5"} />{compact ? null : " History"}
             {history.length > 0 && <span className="text-xs text-neutral-400">{history.length}</span>}
           </Button>
         </PopoverTrigger>
         <PopoverContent align="end" className="w-80 max-h-[60vh] overflow-y-auto">
-          <p className="text-sm font-bold text-neutral-800 dark:text-neutral-100 mb-3">Status history</p>
+          <p className="text-sm font-bold text-neutral-800 dark:text-neutral-100 mb-3">
+            Status history
+            {compact && cutoff.reopenCount > 0 && <span className="ml-2 text-xs font-normal text-neutral-500">Reopened ×{cutoff.reopenCount}</span>}
+          </p>
           <StatusHistoryList history={history} />
         </PopoverContent>
       </Popover>
