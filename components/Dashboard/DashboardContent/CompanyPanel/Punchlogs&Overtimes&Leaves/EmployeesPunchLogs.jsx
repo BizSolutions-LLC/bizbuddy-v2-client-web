@@ -43,6 +43,7 @@ import {
   Upload,
   History,
   Utensils,
+  Columns3,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { toast, Toaster } from "sonner";
@@ -1149,8 +1150,85 @@ const GenerateReportModal = ({
   onGenerate,
   patientBilling = false, // BB-154: Patient Hours (billing) only while patient billing is on
   patients = [],          // active patients for its filter
+  companyId = null,       // BB-174: column choice is remembered per company and format
+  token,
+  apiUrl,
 }) => {
   const [reportType,    setReportType]    = useState("xlsx-detail");
+  // BB-174: Punches-table column picker (Excel Detail and PDF only). The list comes from
+  // the server; the browser keeps the UNticked keys so columns added later start ticked.
+  const pickerFormat = reportType === "xlsx-detail" ? "xlsx" : reportType === "pdf" ? "pdf" : null;
+  const [columns,        setColumns]        = useState([]);
+  const [unticked,       setUnticked]       = useState(() => new Set());
+  const [columnsLoading, setColumnsLoading] = useState(false);
+  const [columnsError,   setColumnsError]   = useState(null);
+  const [columnsOpen,    setColumnsOpen]    = useState(false);
+  const columnsStorageKey = companyId && pickerFormat ? `bb.punchLogReport.columns.${companyId}.${pickerFormat}` : null;
+
+  useEffect(() => {
+    if (!open || !pickerFormat || !apiUrl || !token) return;
+    let cancelled = false;
+    setColumns([]);
+    setUnticked(new Set());
+    setColumnsError(null);
+    setColumnsLoading(true);
+    (async () => {
+      try {
+        const res = await fetch(`${apiUrl}/api/reports/punch-logs/columns?format=${pickerFormat}&scope=team`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+        });
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(j.message || `Could not load the columns (${res.status})`);
+        if (cancelled) return;
+        const list = Array.isArray(j.columns) ? j.columns : [];
+        // Saved choice, cleaned: keep only keys the server still lists and can be unticked
+        const allowed = new Set(list.filter((c) => !c.locked).map((c) => c.key));
+        let saved = [];
+        if (columnsStorageKey) {
+          try { saved = JSON.parse(localStorage.getItem(columnsStorageKey) || "[]"); } catch { saved = []; }
+        }
+        const cleaned = (Array.isArray(saved) ? saved : []).filter((k) => allowed.has(k));
+        if (columnsStorageKey) {
+          try { localStorage.setItem(columnsStorageKey, JSON.stringify(cleaned)); } catch { /* private mode */ }
+        }
+        setColumns(list);
+        setUnticked(new Set(cleaned));
+      } catch (e) {
+        if (!cancelled) setColumnsError(e.message);
+      } finally {
+        if (!cancelled) setColumnsLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [open, pickerFormat, companyId, apiUrl, token]);
+
+  const saveUnticked = (next) => {
+    setUnticked(next);
+    if (columnsStorageKey) {
+      try { localStorage.setItem(columnsStorageKey, JSON.stringify([...next])); } catch { /* private mode */ }
+    }
+  };
+  const toggleColumn = (key, checked) => {
+    const next = new Set(unticked);
+    if (checked) next.delete(key); else next.add(key);
+    saveUnticked(next);
+  };
+  const columnGroups = useMemo(() => {
+    const groups = [];
+    const byKey = new Map();
+    for (const c of columns) {
+      const g = c.group ?? c.groupLabel ?? "other";
+      if (!byKey.has(g)) { const entry = { key: g, label: c.groupLabel ?? g, items: [] }; byKey.set(g, entry); groups.push(entry); }
+      byKey.get(g).items.push(c);
+    }
+    return groups;
+  }, [columns]);
+  const tickedCount = columns.filter((c) => c.locked || !unticked.has(c.key)).length;
+  // null → send nothing (all ticked, list not loaded, or a report type without the picker)
+  const chosenColumns = pickerFormat && columns.length && tickedCount < columns.length
+    ? columns.filter((c) => c.locked || !unticked.has(c.key)).map((c) => c.key)
+    : null;
   const [patientFilter, setPatientFilter] = useState("all"); // BB-154: "all" | "unassigned" | patientId
   const [reportFrom,    setReportFrom]    = useState(defaultFrom);
   const [reportTo,      setReportTo]      = useState(defaultTo);
@@ -1331,6 +1409,66 @@ const GenerateReportModal = ({
               </div>
             </div>
 
+            {/* BB-174: Columns — Punches table of Excel Detail / PDF */}
+            {pickerFormat && (
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setColumnsOpen((v) => !v)}
+                  className="w-full flex items-center justify-between text-xs font-semibold text-muted-foreground uppercase tracking-wide hover:text-foreground"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Columns3 className="w-3.5 h-3.5" /> Columns
+                    {columns.length > 0 && <span className="normal-case font-normal tracking-normal">· {tickedCount} of {columns.length}</span>}
+                  </span>
+                  {columnsOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                </button>
+
+                {columnsOpen && (
+                  columnsLoading ? (
+                    <p className="text-xs text-muted-foreground flex items-center gap-1.5"><RefreshCw className="w-3 h-3 animate-spin" /> Loading columns…</p>
+                  ) : columnsError ? (
+                    <p className="text-xs text-destructive">{columnsError} The report will include every column.</p>
+                  ) : columns.length > 0 && (
+                    <div className="rounded-md border p-3 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <p className="text-[11px] text-muted-foreground">Applies to the Punches table only. Order stays standard.</p>
+                        <div className="flex items-center gap-1">
+                          <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => saveUnticked(new Set())} disabled={unticked.size === 0}>Select all</Button>
+                          <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => saveUnticked(new Set())} disabled={unticked.size === 0}>Reset to default</Button>
+                        </div>
+                      </div>
+                      {columnGroups.map((g) => (
+                        <div key={g.key} className="space-y-1.5">
+                          <p className="text-[11px] font-medium text-muted-foreground">{g.label}</p>
+                          <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
+                            {g.items.map((c) => {
+                              const id = `report-col-${pickerFormat}-${c.key}`;
+                              return (
+                                <div key={c.key} className="flex items-start gap-2">
+                                  <Checkbox
+                                    id={id}
+                                    checked={c.locked || !unticked.has(c.key)}
+                                    disabled={c.locked}
+                                    onCheckedChange={(v) => toggleColumn(c.key, v === true)}
+                                    className="mt-0.5"
+                                  />
+                                  <label htmlFor={id} className={cn("text-xs leading-tight", c.locked ? "text-muted-foreground" : "cursor-pointer")}>
+                                    {c.label}
+                                    {c.auto && <span className="block text-[10px] text-muted-foreground">Shown when the report has Training or Driver/Aide punches</span>}
+                                  </label>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                )}
+              </div>
+            )}
+
           </div>
         </ScrollArea>
 
@@ -1347,7 +1485,7 @@ const GenerateReportModal = ({
           <DialogFooter className="gap-2">
             <Button variant="outline" onClick={() => onOpenChange(false)} disabled={generating}>Cancel</Button>
             <Button
-              onClick={() => onGenerate({ type: reportType, from: reportFrom, to: reportTo, cutoffId, cutoffPeriodIds: selectedGroup?.periods.map((p) => p.id), patientId: patientFilter })}
+              onClick={() => onGenerate({ type: reportType, from: reportFrom, to: reportTo, cutoffId, cutoffPeriodIds: selectedGroup?.periods.map((p) => p.id), patientId: patientFilter, columns: chosenColumns })}
               disabled={generating || !reportFrom || !reportTo || Boolean(patientRangeError)}
               className="bg-orange-500 hover:bg-orange-600 text-white"
             >
@@ -1812,7 +1950,7 @@ export default function EmployeesPunchLogs() {
   const showReviewedNote = listMeta?.basis === "reviewed" || listMeta?.basis === "partial";
 
   // ── Generate report (modal handler) ──────────────────────────────────────────
-  const handleGenerateReport = async ({ type, from, to, cutoffId, cutoffPeriodIds, patientId }) => {
+  const handleGenerateReport = async ({ type, from, to, cutoffId, cutoffPeriodIds, patientId, columns }) => {
     setGenerating(true);
     try {
       // BB-154: Patient Hours (billing) — its own endpoint. A cutoff group can span departments, so its dates are sent.
@@ -1837,6 +1975,8 @@ export default function EmployeesPunchLogs() {
       if (ids.length) p.set("employeeIds", ids.join(","));
       if (filters.punchType !== "all") p.set("punchType", filters.punchType);
       if (filters.status    !== "all") p.set("status",    filters.status);
+      // BB-174: chosen Punches-table columns (Excel Detail / PDF only; omitted when all are ticked)
+      if ((format === "xlsx" || format === "pdf") && columns?.length) p.set("columns", columns.join(","));
       const filename = await downloadServerReport({ apiUrl: API_URL, token, path: `/api/reports/punch-logs?${p}`, fallbackFilename: format === "pdf" ? "punch-logs.pdf" : format === "xlsx" ? "punch-logs.xlsx" : "punch-logs-payroll.xlsx" });
       toast.success(filename);
       setGenerateModalOpen(false);
@@ -2962,6 +3102,9 @@ export default function EmployeesPunchLogs() {
         onGenerate={handleGenerateReport}
         patientBilling={patientBilling}
         patients={reportPatients}
+        companyId={companyId}
+        token={token}
+        apiUrl={API_URL}
       />
 
       <ImportPunchLogs
